@@ -123,6 +123,9 @@ class Session:
         self._lines: asyncio.Queue[str] = asyncio.Queue()
         self._send_lock = asyncio.Lock()
         self.ready = False
+        # Reports the Flipper sends right after OK can arrive before
+        # authenticate() has resumed; they're held and handled once it has
+        self._early: list[str] = []
         self.on_command: CommandCallback | None = None
         self.on_browse: BrowseCallback | None = None
         self.on_browse_play: BrowseCallback | None = None
@@ -139,6 +142,9 @@ class Session:
                 self._handle_command(line)
             elif line.startswith(("BR|", "BP|")):
                 self._handle_browse(line)
+            elif line.startswith(("BAT|", "VER|")) and not self.ready:
+                if len(self._early) < 8:
+                    self._early.append(line)
             elif line.startswith("BAT|"):
                 self._handle_battery(line)
             elif line.startswith("VER|"):
@@ -209,8 +215,19 @@ class Session:
         await self.send(f"AUTH|{mac(token, 'H', flipper_nonce)}")
         fields = await self._expect("OK", "AUTHFAIL")
         if fields[0] != "OK":
+            self._early.clear()
             raise AuthError("The Flipper didn't accept our pairing token")
         self.ready = True
+
+    def handle_early_reports(self) -> None:
+        """Handle reports that came in during the handshake. Call it once the
+        callbacks are set."""
+        early, self._early = self._early, []
+        for line in early:
+            if line.startswith("BAT|"):
+                self._handle_battery(line)
+            else:
+                self._handle_version(line)
 
     # ----- after the handshake -----
 

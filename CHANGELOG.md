@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 — 2026-12-11
+
+- Fixed: the app's version report could be dropped when it arrived in the same instant the connection finished setting up. It was never re-sent, so the update entity stayed "unknown". Reports that arrive during setup are now held and handled.
+- The update entity now recognises HA Remote 0.4 and older, which don't report a version and can't update over Bluetooth. It shows "0.4 or older", the latest release, and a note to copy 0.5 or newer once with qFlipper, instead of "unknown".
+
+
 ## 0.3.1 — 2026-12-11
 
 - New: volume controls at the top of a media player's library: Volume up, Volume down, Mute/Unmute and a Set volume list (0–100%), offered as far as the player supports them. The current volume shows in the title.
