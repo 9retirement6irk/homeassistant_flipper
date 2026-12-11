@@ -14,11 +14,24 @@
 /* Bytes per notification; fits the default 23 byte ATT MTU */
 #define ZR_PROFILE_CHUNK (20)
 
-/* Called from the BLE thread with bytes Home Assistant wrote: copy and return */
-typedef void (*ZrProfileRxCallback)(const uint8_t* data, size_t len, void* context);
+typedef enum {
+    ZrProfileEventData, // Home Assistant wrote bytes to RX
+    ZrProfileEventSubscribed, // Home Assistant switched TX notifications on
+    ZrProfileEventUnsubscribed, // ... or off
+} ZrProfileEvent;
+
+/* Called from the BLE thread: copy what you need and return.
+ * The firmware reports a connection (BtStatusConnected) only after BLE pairing,
+ * which this profile doesn't do, so these events are how the app knows Home
+ * Assistant is there. */
+typedef void (*ZrProfileCallback)(
+    ZrProfileEvent event,
+    const uint8_t* data,
+    size_t len,
+    void* context);
 
 typedef struct {
-    ZrProfileRxCallback callback;
+    ZrProfileCallback callback;
     void* context;
 } BleProfileZrParams;
 

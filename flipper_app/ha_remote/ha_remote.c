@@ -33,6 +33,8 @@
 typedef enum {
     ZrEventTypeInput,
     ZrEventTypeRx,
+    ZrEventTypeLinkUp,
+    ZrEventTypeLinkDown,
     ZrEventTypeBtStatus,
 } ZrEventType;
 
@@ -53,7 +55,9 @@ typedef struct {
     Storage* storage;
 
     Bt* bt;
-    BtStatus bt_status;
+    /* Home Assistant is connected. Tracked here because the firmware only
+     * reports BtStatusConnected after BLE pairing, which this app doesn't use. */
+    bool link_up;
     FuriHalBleProfileBase* profile;
     BleProfileZrParams profile_params;
     FuriStreamBuffer* rx;
@@ -101,7 +105,7 @@ static bool zr_token_load(ZrApp* app, uint8_t* token) {
 
 static void zr_proto_send(void* ctx, const char* line) {
     ZrApp* app = ctx;
-    if(!app->profile || app->bt_status != BtStatusConnected) return;
+    if(!app->profile || !app->link_up) return;
 
     size_t len = strlen(line);
     size_t sent = 0;
@@ -133,11 +137,16 @@ static void zr_proto_token_changed(void* ctx, bool paired, const uint8_t* token)
 
 /* ---------- BLE callbacks (BLE thread: hand over and return) ---------- */
 
-static void zr_rx_callback(const uint8_t* data, size_t len, void* context) {
+static void zr_profile_callback(ZrProfileEvent type, const uint8_t* data, size_t len, void* context) {
     ZrApp* app = context;
-    size_t sent = furi_stream_buffer_send(app->rx, data, len, 0);
-    if(sent < len) FURI_LOG_W(TAG, "RX buffer full, dropped %u bytes", len - sent);
-    ZrEvent event = {.type = ZrEventTypeRx};
+    ZrEvent event;
+    if(type == ZrProfileEventData) {
+        size_t sent = furi_stream_buffer_send(app->rx, data, len, 0);
+        if(sent < len) FURI_LOG_W(TAG, "RX buffer full, dropped %u bytes", len - sent);
+        event.type = ZrEventTypeRx;
+    } else {
+        event.type = type == ZrProfileEventSubscribed ? ZrEventTypeLinkUp : ZrEventTypeLinkDown;
+    }
     furi_message_queue_put(app->queue, &event, 0);
 }
 
@@ -206,7 +215,7 @@ static void zr_draw_callback(Canvas* canvas, void* context) {
     ZrApp* app = context;
     furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
     ZrProto* proto = &app->proto;
-    bool connected = app->bt_status == BtStatusConnected;
+    bool connected = app->link_up;
     canvas_clear(canvas);
 
     if(!proto->paired) {
@@ -306,7 +315,7 @@ static void zr_bt_start(ZrApp* app) {
     furi_delay_ms(200); // let the radio core finish writing its storage
     bt_keys_storage_set_storage_path(app->bt, ZR_KEYS_PATH);
 
-    app->profile_params.callback = zr_rx_callback;
+    app->profile_params.callback = zr_profile_callback;
     app->profile_params.context = app;
     app->profile = bt_profile_start(app->bt, ble_profile_zr, &app->profile_params);
     if(!app->profile) {
@@ -339,7 +348,6 @@ int32_t ha_remote_app(void* p) {
     app->rx = furi_stream_buffer_alloc(ZR_RX_BUFFER, 1);
     app->notifications = furi_record_open(RECORD_NOTIFICATION);
     app->storage = furi_record_open(RECORD_STORAGE);
-    app->bt_status = BtStatusOff;
 
     ZrProtoCallbacks callbacks = {
         .send = zr_proto_send,
@@ -369,7 +377,16 @@ int32_t ha_remote_app(void* p) {
         case ZrEventTypeInput:
             running = zr_handle_input(app, &event.input);
             break;
+        case ZrEventTypeLinkUp:
+            app->link_up = true;
+            break;
+        case ZrEventTypeLinkDown:
+            app->link_up = false;
+            zr_proto_disconnected(&app->proto);
+            furi_stream_buffer_reset(app->rx);
+            break;
         case ZrEventTypeRx: {
+            app->link_up = true; // in case the subscription event was missed
             uint8_t buf[64];
             size_t n;
             while((n = furi_stream_buffer_receive(app->rx, buf, sizeof(buf), 0)) > 0) {
@@ -382,8 +399,10 @@ int32_t ha_remote_app(void* p) {
             break;
         }
         case ZrEventTypeBtStatus:
-            app->bt_status = event.bt_status;
-            if(event.bt_status != BtStatusConnected) {
+            // Without pairing the firmware never reports "connected", but after
+            // a disconnect it restarts advertising, which shows up here
+            if(event.bt_status != BtStatusConnected && app->link_up) {
+                app->link_up = false;
                 zr_proto_disconnected(&app->proto);
                 furi_stream_buffer_reset(app->rx);
             }
