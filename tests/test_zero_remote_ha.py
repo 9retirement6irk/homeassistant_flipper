@@ -194,7 +194,7 @@ def test_config_flow_pairs_and_picks_entities():
         from custom_components.zero_remote.const import SERVICE_UUID
         from custom_components.zero_remote.protocol import InvalidPinError
 
-        info = SimpleNamespace(address=ADDRESS, name="HARemote", service_uuids=[SERVICE_UUID])
+        info = SimpleNamespace(address=ADDRESS, name="HARmt", service_uuids=[SERVICE_UUID])
         other = SimpleNamespace(address="11:22:33:44:55:66", name="Phone", service_uuids=[])
         flow = flow_for(hass)
         pair = AsyncMock(side_effect=[InvalidPinError, None])

@@ -7,7 +7,7 @@ App(
     stack_size=4 * 1024,
     sources=["*.c", "!tests"],
     fap_category="Bluetooth",
-    fap_version="0.1",
+    fap_version="0.2",
     fap_icon="ha_remote.png",
     fap_description="Control Home Assistant entities over Bluetooth proxies",
     fap_author="WXCYBER",

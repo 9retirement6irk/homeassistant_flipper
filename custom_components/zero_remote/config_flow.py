@@ -31,6 +31,7 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_ENTITIES,
+    DEVICE_NAME,
     CONF_TOKEN,
     DOMAIN,
     MAX_ENTITIES,
@@ -72,7 +73,7 @@ class ZeroRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._address: str | None = None
-        self._name: str = "Flipper"
+        self._name: str = DEVICE_NAME
         self._token: bytes | None = None
         self._discovered: dict[str, str] = {}
 
@@ -89,7 +90,7 @@ class ZeroRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(discovery_info.address)
         self._abort_if_unique_id_configured()
         self._address = discovery_info.address
-        self._name = discovery_info.name or "Flipper"
+        self._name = DEVICE_NAME
         self.context["title_placeholders"] = {"name": self._name}
         return await self.async_step_pair()
 
@@ -101,13 +102,13 @@ class ZeroRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(address, raise_on_progress=False)
             self._abort_if_unique_id_configured()
             self._address = address
-            self._name = self._discovered.get(address, "Flipper")
+            self._name = DEVICE_NAME
             return await self.async_step_pair()
 
         configured = self._async_current_ids(include_ignore=False)
         for info in async_discovered_service_info(self.hass, connectable=True):
             if SERVICE_UUID in info.service_uuids and info.address not in configured:
-                self._discovered[info.address] = f"{info.name or 'Flipper'} ({info.address})"
+                self._discovered[info.address] = f"{DEVICE_NAME} ({info.address})"
         if not self._discovered:
             return self.async_abort(reason="no_devices_found")
         return self.async_show_form(
