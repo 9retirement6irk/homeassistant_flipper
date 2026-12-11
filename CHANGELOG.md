@@ -1,8 +1,14 @@
 # Changelog
 
+## 0.1.2 — 2026-12-10
+
+- Fixed: after closing and reopening HA Remote, the Flipper stayed on "Waiting for Home Assistant". Home Assistant only reports an advertisement when it changes, and the Flipper's never does, so the integration now also checks every 5 seconds whether the Flipper was heard recently. Failed attempts are retried after 5 seconds instead of 15.
+
+
 ## ESPHome ping — 2026-12-10
 
 - New: `esphome/flipper_ping.yaml`, an ESPHome package that pairs an ESP32 with the Flipper (typing its PIN once) and sets off the Flipper's ping alert from a Home Assistant button, with no app open on the Flipper.
+
 ## HA Remote app 0.3 — 2026-12-10
 
 - Fixed: the app never answered Home Assistant, so pairing failed with "Couldn't reach the Flipper". The firmware only reports a connection after Bluetooth pairing, which this app doesn't use, so the app now tracks the connection itself (Home Assistant subscribing to notifications or writing).

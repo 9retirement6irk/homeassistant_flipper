@@ -263,3 +263,47 @@ def test_manifest_matches_the_flipper_uuid():
     profile = (ROOT / "flipper_app" / "ha_remote" / "zr_profile.c").read_text()
     # 7a3e0001-5f2c-4c8b-9d1e-2b6f4a8c0e51, least significant byte first
     assert "{0x51, 0x0e, 0x8c, 0x4a, 0x6f, 0x2b, 0x1e, 0x9d, 0x8b, 0x4c, 0x2c, 0x5f, b, 0x00, 0x3e, 0x7a}" in profile
+
+
+def test_reconnects_when_the_app_is_reopened():
+    """Home Assistant doesn't report an unchanged advertisement again, so the
+    device polls for a recently heard Flipper instead."""
+
+    async def body(hass):
+        from custom_components.zero_remote import device as device_mod
+        from custom_components.zero_remote.device import ZeroRemoteDevice
+
+        dev = ZeroRemoteDevice(hass, make_entry([]))
+        now = 1000.0
+        info = SimpleNamespace(time=now - 3)
+        with (
+            patch.object(device_mod, "monotonic_time_coarse", return_value=now),
+            patch.object(device_mod.bluetooth, "async_last_service_info", return_value=info),
+            patch.object(dev, "_schedule_connect") as schedule,
+        ):
+            dev._async_poll()
+            assert schedule.call_count == 1  # heard 3 s ago: connect
+
+            info.time = now - 60
+            dev._async_poll()
+            assert schedule.call_count == 1  # not heard for a minute: app closed
+
+            info.time = now - 1
+            dev.connected = True
+            dev._async_poll()
+            assert schedule.call_count == 1  # already connected
+
+            dev.connected = False
+            dev._retry_at = float("inf")
+            dev._async_poll()
+            assert schedule.call_count == 1  # backing off after a failure
+
+            dev._retry_at = 0
+            with patch.object(device_mod.bluetooth, "async_last_service_info", return_value=None):
+                dev._async_poll()
+            assert schedule.call_count == 1  # never heard
+
+            dev._async_poll()
+            assert schedule.call_count == 2
+
+    run_in_hass(body)
