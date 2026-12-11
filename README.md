@@ -11,6 +11,7 @@ Zero Remote turns a Flipper Zero into a remote for Home Assistant over Bluetooth
 | OK | toggle, run a scene or script, press a button, play/pause, lock/unlock |
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
 | OK on a media player | open its library (see below) |
+| OK on a select or input select | pick from its options (the current one is marked `*`) |
 | Hold OK (waiting screen) | unpair |
 
 The Flipper can also show sensors and binary sensors, read-only.

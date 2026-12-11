@@ -2,7 +2,8 @@
 
 ## 0.2.0 / HA Remote app 0.4 — 2026-12-10
 
-- New: music library on the Flipper. OK on a media player opens its library from the player's media browser. With Music Assistant, that's playlists, artists, albums, tracks, radio stations, podcasts and audiobooks, plus play/pause, next and previous. OK plays, Right opens, and long lists come 20 at a time. Needs both the integration and the Flipper app updated.
+- New: music library on the Flipper. OK on a media player opens its library from the player's media browser. With Music Assistant, that's playlists, artists, albums, tracks, radio stations, podcasts and audiobooks, plus play/pause, next and previous. OK plays, Right opens, and long lists come 20 at a time. - New: OK on a select or input select opens a list of its options (the current one marked `*`). Picking one selects it.
+- Both need the integration and the Flipper app updated.
 
 
 ## 0.1.2 — 2026-12-10

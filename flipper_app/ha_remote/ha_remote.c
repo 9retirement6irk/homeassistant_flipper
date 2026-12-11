@@ -212,7 +212,11 @@ static void zr_draw_list(Canvas* canvas, ZrApp* app) {
     }
 }
 
-/* ---------- media browser ---------- */
+/* ---------- media browser (also a select's options) ---------- */
+
+static bool zr_is_select(const char* kind) {
+    return strcmp(kind, "select") == 0 || strcmp(kind, "input_select") == 0;
+}
 
 /* Rows on a browser page: "< Previous" unless it's the first page, the items,
  * then "More" if the node has more */
@@ -346,6 +350,8 @@ static void zr_browser_input(ZrApp* app, const InputEvent* input) {
         if(play) {
             if(zr_proto_browse_play(proto, item)) {
                 notification_message(app->notifications, &sequence_blink_blue_10);
+                // Picking an option is the end of it: back to the entity list
+                if(zr_is_select(proto->entities[b->entity].kind)) zr_proto_browse_close(proto);
             }
         } else if(it->flags & ZR_BROWSE_EXPANDABLE) {
             zr_proto_browse_enter(proto, item, b->selected);
@@ -444,8 +450,9 @@ static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
     } else if(input->key == InputKeyDown && press) {
         zr_move(app, 1);
     } else if(input->key == InputKeyOk && input->type == InputTypeShort) {
-        if(strcmp(proto->entities[app->selected].kind, "media_player") == 0) {
-            // A media player opens its library instead
+        const char* kind = proto->entities[app->selected].kind;
+        if(strcmp(kind, "media_player") == 0 || zr_is_select(kind)) {
+            // A media player opens its library, a select its options
             zr_proto_browse_open(proto, app->selected);
             app->browse_top = 0;
             return true;

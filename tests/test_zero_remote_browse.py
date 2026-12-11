@@ -239,3 +239,46 @@ def test_device_answers_the_flipper():
         assert len(session.pages) == 2 and len(played) == 1
 
     run_in_hass(body)
+
+
+def test_select_opens_as_its_options():
+    async def body(hass):
+        from custom_components.zero_remote.browse import MediaBrowser, call_for
+
+        hass.states.async_set(
+            "input_select.house_mode",
+            "Away",
+            {"friendly_name": "House mode", "options": ["Home", "Away", "Night | quiet"]},
+        )
+        browser = MediaBrowser(hass)
+        title, total, items = await browser.async_page("input_select.house_mode", 0, 0)
+        assert (title, total) == ("House mode", 3)
+        assert [(i.name, i.flags) for i in items] == [
+            ("Home", "p"),
+            ("* Away", "p"),
+            ("Night | quiet", "p"),
+        ]
+        call = call_for("input_select.house_mode", browser.item("input_select.house_mode", 0, 2))
+        assert (call.domain, call.service, call.data) == (
+            "input_select",
+            "select_option",
+            {"entity_id": "input_select.house_mode", "option": "Night | quiet"},
+        )
+
+        # Reopening shows the new current option
+        hass.states.async_set(
+            "input_select.house_mode",
+            "Night | quiet",
+            {"friendly_name": "House mode", "options": ["Home", "Away", "Night | quiet"]},
+        )
+        _, _, items = await browser.async_page("input_select.house_mode", 0, 0)
+        assert [i.name for i in items] == ["Home", "Away", "* Night | quiet"]
+
+        hass.states.async_set("select.fan_speed", "low", {"options": ["low", "high"]})
+        call = call_for(
+            "select.fan_speed",
+            (await browser.async_page("select.fan_speed", 0, 0))[2][1],
+        )
+        assert (call.domain, call.data["option"]) == ("select", "high")
+
+    run_in_hass(body)

@@ -65,4 +65,6 @@ HA → BX|<node>|<offset>|<message>                     instead, when it can't b
 F  → BP|<generation>|<entity index>|<node>|<position>  play item number <position> of <node>
 ```
 
+A select or input_select opens the same way, as its options: each is playable, the current one starts with `* `, and playing one selects it. The Flipper then goes back to the entity list.
+
 Pages hold up to 20 items. Flags are any of `p` (playable), `e` (opens: its child node is non-zero) and `c` (a play/pause, next or previous control). Node numbers are handed out by Home Assistant when a page is sent and are valid for the connection. The Flipper ignores a `BL`, `BE` or `BX` that names a node or offset other than the one it asked for last. Home Assistant sends a new list with a new generation whenever the chosen entities change, and it ignores a `CMD` that names an older generation. After every `CMD`, Home Assistant sends an `S` for that entity, even if nothing changed. That clears the "..." the Flipper shows while it waits.

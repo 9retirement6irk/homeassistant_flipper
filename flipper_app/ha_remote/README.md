@@ -5,7 +5,7 @@ This app turns the Flipper Zero into a remote for Home Assistant. It advertises 
 | Button | In the list |
 |---|---|
 | Up / Down | move |
-| OK | toggle, run, press, lock/unlock; on a media player, open its library |
+| OK | toggle, run, press, lock/unlock; on a media player, open its library; on a select, pick an option |
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
 | Back | exit |
 | Hold OK (waiting screen) | unpair |

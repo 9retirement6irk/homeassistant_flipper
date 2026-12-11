@@ -1,9 +1,13 @@
-"""Media browser for the Flipper: a media player's library, one page at a time.
+"""Browser for the Flipper: a media player's library, or a select's options,
+one page at a time.
 
 Uses the player's own media browser, the one Home Assistant's Media panel
 shows. For a Music Assistant player that's Artists, Albums, Tracks, Playlists,
 Radio stations, Podcasts and Audiobooks, and opening an artist or an album lists
 what's in it. The top level also has play/pause, next and previous.
+
+A select or input_select opens as its list of options, the current one marked,
+and picking one selects it.
 
 The Flipper only ever sees small numbers: node 0 is a player's top level, and
 every folder it may open gets a node number here when its page is sent.
@@ -27,6 +31,8 @@ from .actions import Call
 _LOGGER = logging.getLogger(__name__)
 
 PAGE = 20  # ZR_BROWSE_PAGE in zr_proto.h
+SELECT_DOMAINS = ("select", "input_select")
+CURRENT_MARK = "* "
 MAX_NODES = 300
 
 COMMANDS = (
@@ -48,6 +54,7 @@ class Item:
     command: str | None = None  # media_player service for the top-level controls
     content_id: str | None = None
     content_type: str | None = None
+    option: str | None = None  # for a select: the option to pick
     child: int = 0  # node number once the Flipper has seen it
 
     @property
@@ -90,7 +97,24 @@ class MediaBrowser:
             raise BrowseFailed("Gone; go back and reopen")
         return node
 
+    def _load_options(self, node: Node) -> None:
+        state = self.hass.states.get(node.entity_id)
+        if state is None:
+            raise BrowseFailed("Entity not found")
+        options = state.attributes.get("options") or []
+        node.items = [
+            Item(
+                name=(CURRENT_MARK if option == state.state else "") + str(option),
+                playable=True,
+                option=str(option),
+            )
+            for option in options
+        ]
+
     async def _load(self, node: Node) -> None:
+        if node.entity_id.split(".", 1)[0] in SELECT_DOMAINS:
+            self._load_options(node)
+            return
         component = self.hass.data.get(DATA_COMPONENT)
         entity = component.get_entity(node.entity_id) if component else None
         items: list[Item] = []
@@ -163,6 +187,9 @@ class MediaBrowser:
 def call_for(entity_id: str, item: Item) -> Call | None:
     """What playing an item does."""
     target = {"entity_id": entity_id}
+    if item.option is not None:
+        domain = entity_id.split(".", 1)[0]
+        return Call(domain, "select_option", {**target, "option": item.option})
     if item.command:
         return Call("media_player", item.command, target)
     if item.playable and item.content_id is not None:
