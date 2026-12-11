@@ -20,6 +20,13 @@
 #define ZR_KIND_MAX         (16)
 #define ZR_LINE_MAX         (160)
 
+/* Media browser: one page of a media player's library at a time */
+#define ZR_BROWSE_PAGE       (20)
+#define ZR_BROWSE_DEPTH      (8)
+#define ZR_BROWSE_PLAYABLE   (1 << 0) // OK plays it
+#define ZR_BROWSE_EXPANDABLE (1 << 1) // has items of its own
+#define ZR_BROWSE_COMMAND    (1 << 2) // play/pause, next, previous
+
 typedef enum {
     ZrSessionIdle, // no Home Assistant connected, or it hasn't said hello
     ZrSessionHello, // we answered HELLO, waiting for AUTH
@@ -32,6 +39,35 @@ typedef struct {
     char state[ZR_STATE_MAX];
     bool pending; // a command was sent and no new state has come back yet
 } ZrEntity;
+
+typedef struct {
+    char name[ZR_NAME_MAX];
+    uint32_t child; // node to ask for when opening it, 0 if it can't be opened
+    uint8_t flags; // ZR_BROWSE_*
+} ZrBrowseItem;
+
+typedef struct {
+    uint32_t node;
+    uint32_t offset;
+    uint8_t selected;
+} ZrBrowseLevel;
+
+typedef struct {
+    bool active;
+    uint8_t entity; // index in the entity list
+    bool loading;
+    uint32_t node; // node 0 is the player's top level
+    uint32_t offset; // first item of this page
+    uint32_t total; // items in the whole node
+    uint8_t count; // items on this page
+    uint8_t received;
+    uint8_t selected; // where the cursor goes when this page arrives
+    char title[ZR_NAME_MAX];
+    char error[ZR_NAME_MAX];
+    ZrBrowseItem items[ZR_BROWSE_PAGE];
+    ZrBrowseLevel stack[ZR_BROWSE_DEPTH];
+    uint8_t depth;
+} ZrBrowse;
 
 typedef struct {
     /* Sends one message; the implementation adds the newline */
@@ -59,6 +95,8 @@ typedef struct {
     bool list_complete;
     ZrEntity entities[ZR_MAX_ENTITIES];
 
+    ZrBrowse browse;
+
     char line[ZR_LINE_MAX];
     size_t line_len;
     bool line_overflow;
@@ -80,6 +118,15 @@ void zr_proto_disconnected(ZrProto* proto);
 
 /** Ask Home Assistant to act on an entity: "ok", "left" or "right" */
 bool zr_proto_command(ZrProto* proto, uint8_t index, const char* action);
+
+/** Media browser. All return false if nothing was sent. */
+bool zr_proto_browse_open(ZrProto* proto, uint8_t entity);
+bool zr_proto_browse_enter(ZrProto* proto, uint8_t item, uint8_t selected_now);
+bool zr_proto_browse_page(ZrProto* proto, uint32_t offset);
+bool zr_proto_browse_play(ZrProto* proto, uint8_t item);
+/** Up one level; returns false when the browser closed instead */
+bool zr_proto_browse_back(ZrProto* proto);
+void zr_proto_browse_close(ZrProto* proto);
 
 /** Helpers, exposed for tests */
 void zr_hex_encode(const uint8_t* data, size_t len, char* out);

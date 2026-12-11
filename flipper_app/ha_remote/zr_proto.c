@@ -92,6 +92,7 @@ static void zr_new_pin(ZrProto* proto) {
 }
 
 static void zr_clear_list(ZrProto* proto) {
+    memset(&proto->browse, 0, sizeof(proto->browse)); // indexes into the old list
     proto->count = 0;
     proto->received = 0;
     proto->list_complete = false;
@@ -234,6 +235,151 @@ static void zr_handle_state(ZrProto* proto, char** f, size_t n) {
     e->pending = false;
 }
 
+/* ---------- media browser ---------- */
+
+static bool zr_browse_request(ZrProto* proto, uint32_t node, uint32_t offset) {
+    ZrBrowse* b = &proto->browse;
+    if(proto->session != ZrSessionReady) return false;
+    b->node = node;
+    b->offset = offset;
+    b->total = 0;
+    b->count = 0;
+    b->received = 0;
+    b->loading = true;
+    b->error[0] = '\0';
+    char out[64];
+    snprintf(
+        out,
+        sizeof(out),
+        "BR|%lu|%u|%lu|%lu",
+        (unsigned long)proto->generation,
+        b->entity,
+        (unsigned long)node,
+        (unsigned long)offset);
+    zr_send(proto, out);
+    return true;
+}
+
+bool zr_proto_browse_open(ZrProto* proto, uint8_t entity) {
+    if(proto->session != ZrSessionReady || !proto->list_complete || entity >= proto->count) {
+        return false;
+    }
+    ZrBrowse* b = &proto->browse;
+    memset(b, 0, sizeof(ZrBrowse));
+    b->active = true;
+    b->entity = entity;
+    zr_copy(b->title, sizeof(b->title), proto->entities[entity].name);
+    return zr_browse_request(proto, 0, 0);
+}
+
+bool zr_proto_browse_enter(ZrProto* proto, uint8_t item, uint8_t selected_now) {
+    ZrBrowse* b = &proto->browse;
+    if(!b->active || b->loading || item >= b->count || !b->items[item].child) return false;
+    if(b->depth >= ZR_BROWSE_DEPTH) return false;
+    b->stack[b->depth++] = (ZrBrowseLevel){b->node, b->offset, selected_now};
+    uint32_t child = b->items[item].child;
+    b->selected = 0;
+    return zr_browse_request(proto, child, 0);
+}
+
+bool zr_proto_browse_page(ZrProto* proto, uint32_t offset) {
+    ZrBrowse* b = &proto->browse;
+    if(!b->active || b->loading) return false;
+    b->selected = 0;
+    return zr_browse_request(proto, b->node, offset);
+}
+
+bool zr_proto_browse_back(ZrProto* proto) {
+    ZrBrowse* b = &proto->browse;
+    if(!b->active) return false;
+    if(b->depth == 0) {
+        b->active = false;
+        return false;
+    }
+    ZrBrowseLevel level = b->stack[--b->depth];
+    b->selected = level.selected;
+    zr_browse_request(proto, level.node, level.offset);
+    return true;
+}
+
+void zr_proto_browse_close(ZrProto* proto) {
+    proto->browse.active = false;
+}
+
+bool zr_proto_browse_play(ZrProto* proto, uint8_t item) {
+    ZrBrowse* b = &proto->browse;
+    if(!b->active || b->loading || item >= b->count || proto->session != ZrSessionReady) {
+        return false;
+    }
+    if(!(b->items[item].flags & (ZR_BROWSE_PLAYABLE | ZR_BROWSE_COMMAND))) return false;
+    char out[64];
+    snprintf(
+        out,
+        sizeof(out),
+        "BP|%lu|%u|%lu|%lu",
+        (unsigned long)proto->generation,
+        b->entity,
+        (unsigned long)b->node,
+        (unsigned long)(b->offset + item));
+    zr_send(proto, out);
+    return true;
+}
+
+static void zr_handle_browse(ZrProto* proto, const char* cmd, char** f, size_t n) {
+    ZrBrowse* b = &proto->browse;
+    if(!b->active) return;
+    uint32_t node, offset, total, count, idx, child;
+
+    if(strcmp(cmd, "BL") == 0) {
+        // BL|<node>|<offset>|<total>|<count>|<title>
+        if(n < 6 || !zr_parse_uint(f[1], 0xffffffu, &node) ||
+           !zr_parse_uint(f[2], 0xffffffu, &offset) || !zr_parse_uint(f[3], 0xffffffu, &total) ||
+           !zr_parse_uint(f[4], 255, &count)) {
+            return;
+        }
+        if(!b->loading || node != b->node || offset != b->offset) return; // an old answer
+        b->total = total;
+        b->count = count > ZR_BROWSE_PAGE ? ZR_BROWSE_PAGE : (uint8_t)count;
+        b->received = 0;
+        memset(b->items, 0, sizeof(b->items));
+        if(f[5][0]) zr_copy(b->title, sizeof(b->title), f[5]);
+    } else if(strcmp(cmd, "BI") == 0) {
+        // BI|<index on page>|<child node>|<flags>|<name>
+        if(!b->loading || n < 5 || !zr_parse_uint(f[1], 255, &idx) || idx >= b->count ||
+           !zr_parse_uint(f[2], 0xffffffu, &child)) {
+            return;
+        }
+        ZrBrowseItem* item = &b->items[idx];
+        item->child = child;
+        item->flags = 0;
+        for(const char* c = f[3]; *c; c++) {
+            if(*c == 'p') item->flags |= ZR_BROWSE_PLAYABLE;
+            if(*c == 'e') item->flags |= ZR_BROWSE_EXPANDABLE;
+            if(*c == 'c') item->flags |= ZR_BROWSE_COMMAND;
+        }
+        if(!child) item->flags &= ~ZR_BROWSE_EXPANDABLE;
+        zr_copy(item->name, sizeof(item->name), f[4]);
+        if(b->received < b->count) b->received++;
+    } else if(strcmp(cmd, "BE") == 0) {
+        // BE|<node>|<offset>
+        if(!b->loading || n < 3 || !zr_parse_uint(f[1], 0xffffffu, &node) ||
+           !zr_parse_uint(f[2], 0xffffffu, &offset) || node != b->node || offset != b->offset) {
+            return;
+        }
+        b->loading = false;
+        if(b->selected >= b->count) b->selected = 0;
+    } else if(strcmp(cmd, "BX") == 0) {
+        // BX|<node>|<offset>|<message>
+        if(!b->loading || n < 4 || !zr_parse_uint(f[1], 0xffffffu, &node) ||
+           !zr_parse_uint(f[2], 0xffffffu, &offset) || node != b->node || offset != b->offset) {
+            return;
+        }
+        b->loading = false;
+        b->count = 0;
+        zr_copy(b->error, sizeof(b->error), f[3]);
+    }
+}
+
 static void zr_handle_line(ZrProto* proto, char* line) {
     char* f[ZR_FIELDS_MAX];
     size_t n = 0;
@@ -266,6 +412,8 @@ static void zr_handle_line(ZrProto* proto, char* line) {
         zr_handle_state(proto, f, n);
     } else if(strcmp(cmd, "PING") == 0) {
         zr_send(proto, "PONG");
+    } else if(cmd[0] == 'B') {
+        zr_handle_browse(proto, cmd, f, n);
     }
 }
 

@@ -50,4 +50,19 @@ F  → CMD|<generation>|<index>|ok | left | right
 HA → PING      F → PONG
 ```
 
-The Flipper shows at most 48 entities. Home Assistant sends a new list with a new generation whenever the chosen entities change, and it ignores a `CMD` that names an older generation. After every `CMD`, Home Assistant sends an `S` for that entity, even if nothing changed. That clears the "..." the Flipper shows while it waits.
+The Flipper shows at most 48 entities.
+
+## Media browser
+
+Pressing OK on a media player opens its library. Home Assistant reads it from the player's own media browser, the one the Media panel shows. For a Music Assistant player, that means Artists, Albums, Tracks, Playlists, Radio stations, Podcasts and Audiobooks. The top level also has play/pause, next and previous.
+
+```
+F  → BR|<generation>|<entity index>|<node>|<offset>    open a page; node 0 is the player's top level
+HA → BL|<node>|<offset>|<total>|<count>|<title>
+HA → BI|<index on page>|<child node>|<flags>|<name>    (count times)
+HA → BE|<node>|<offset>
+HA → BX|<node>|<offset>|<message>                     instead, when it can't be opened
+F  → BP|<generation>|<entity index>|<node>|<position>  play item number <position> of <node>
+```
+
+Pages hold up to 20 items. Flags are any of `p` (playable), `e` (opens: its child node is non-zero) and `c` (a play/pause, next or previous control). Node numbers are handed out by Home Assistant when a page is sent and are valid for the connection. The Flipper ignores a `BL`, `BE` or `BX` that names a node or offset other than the one it asked for last. Home Assistant sends a new list with a new generation whenever the chosen entities change, and it ignores a `CMD` that names an older generation. After every `CMD`, Home Assistant sends an `S` for that entity, even if nothing changed. That clears the "..." the Flipper shows while it waits.

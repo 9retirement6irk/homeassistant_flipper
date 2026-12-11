@@ -92,6 +92,8 @@ class LineBuffer:
 
 
 CommandCallback = Callable[[int, int, str], None]
+# (generation, entity index, node, offset or position)
+BrowseCallback = Callable[[int, int, int, int], None]
 
 
 class Session:
@@ -114,6 +116,8 @@ class Session:
         self._send_lock = asyncio.Lock()
         self.ready = False
         self.on_command: CommandCallback | None = None
+        self.on_browse: BrowseCallback | None = None
+        self.on_browse_play: BrowseCallback | None = None
 
     # ----- transport -----
 
@@ -121,6 +125,8 @@ class Session:
         for line in self._buffer.feed(data):
             if line.startswith("CMD|"):
                 self._handle_command(line)
+            elif line.startswith(("BR|", "BP|")):
+                self._handle_browse(line)
             elif line == "PONG":
                 continue
             else:
@@ -202,8 +208,38 @@ class Session:
     async def send_state(self, idx: int, state: str) -> None:
         await self.send(f"S|{idx}|{clean(state, STATE_MAX)}")
 
+    async def send_browse_page(
+        self,
+        node: int,
+        offset: int,
+        total: int,
+        title: str,
+        items: list[tuple[int, str, str]],
+    ) -> None:
+        """items: (child node or 0, flags of p/e/c, name) for this page."""
+        await self.send(f"BL|{node}|{offset}|{total}|{len(items)}|{clean(title, NAME_MAX)}")
+        for idx, (child, flags, name) in enumerate(items):
+            await self.send(f"BI|{idx}|{child}|{flags}|{clean(name, NAME_MAX)}")
+        await self.send(f"BE|{node}|{offset}")
+
+    async def send_browse_error(self, node: int, offset: int, message: str) -> None:
+        await self.send(f"BX|{node}|{offset}|{clean(message, NAME_MAX)}")
+
     async def ping(self) -> None:
         await self.send("PING")
+
+    def _handle_browse(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 5:
+            _LOGGER.debug("Ignoring %s", line)
+            return
+        try:
+            generation, idx, node, value = (int(x) for x in fields[1:])
+        except ValueError:
+            return
+        callback = self.on_browse if fields[0] == "BR" else self.on_browse_play
+        if callback:
+            callback(generation, idx, node, value)
 
     def _handle_command(self, line: str) -> None:
         fields = line.split("|")

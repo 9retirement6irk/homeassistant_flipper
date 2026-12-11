@@ -6,6 +6,12 @@
  *   #DUMP                   print the state of the protocol
  *   #UNPAIR                 forget the pairing
  *   #DISCONNECT             the BLE link dropped
+ *   #BOPEN <entity>         open the media browser on an entity
+ *   #BENTER <item>          open an item on the current page
+ *   #BPAGE <offset>         another page of the current node
+ *   #BPLAY <item>           play an item
+ *   #BBACK                  up one level (or close)
+ *   #BDUMP                  print the browser page
  * stdout: what the Flipper would notify, plus "#..." lines answering #DUMP
  * and "#TOKEN ..." whenever the token changes.
  */
@@ -87,6 +93,38 @@ int main(int argc, char** argv) {
                 printf("#PIN %s\n", proto.pin);
             } else if(strcmp(line, "#DISCONNECT") == 0) {
                 zr_proto_disconnected(&proto);
+            } else if(strncmp(line, "#BOPEN ", 7) == 0) {
+                if(!zr_proto_browse_open(&proto, (uint8_t)atoi(line + 7))) printf("#BFAIL\n");
+            } else if(strncmp(line, "#BENTER ", 8) == 0) {
+                if(!zr_proto_browse_enter(&proto, (uint8_t)atoi(line + 8), 0)) printf("#BFAIL\n");
+            } else if(strncmp(line, "#BPAGE ", 7) == 0) {
+                if(!zr_proto_browse_page(&proto, (uint32_t)atol(line + 7))) printf("#BFAIL\n");
+            } else if(strncmp(line, "#BPLAY ", 7) == 0) {
+                if(!zr_proto_browse_play(&proto, (uint8_t)atoi(line + 7))) printf("#BFAIL\n");
+            } else if(strcmp(line, "#BBACK") == 0) {
+                printf("#BBACK %d\n", zr_proto_browse_back(&proto));
+            } else if(strcmp(line, "#BDUMP") == 0) {
+                ZrBrowse* b = &proto.browse;
+                printf(
+                    "#BSTATE active=%d loading=%d node=%lu offset=%lu total=%lu count=%u depth=%u title=%s error=%s\n",
+                    b->active,
+                    b->loading,
+                    (unsigned long)b->node,
+                    (unsigned long)b->offset,
+                    (unsigned long)b->total,
+                    b->count,
+                    b->depth,
+                    b->title,
+                    b->error);
+                for(unsigned i = 0; i < b->count; i++) {
+                    printf(
+                        "#BI %u|%lu|%u|%s\n",
+                        i,
+                        (unsigned long)b->items[i].child,
+                        b->items[i].flags,
+                        b->items[i].name);
+                }
+                printf("#END\n");
             }
             fflush(stdout);
             continue;

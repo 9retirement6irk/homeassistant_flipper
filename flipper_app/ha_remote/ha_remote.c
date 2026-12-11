@@ -65,6 +65,7 @@ typedef struct {
     ZrProto proto;
     uint8_t selected;
     uint8_t top;
+    uint8_t browse_top; // first row shown in the media browser
 } ZrApp;
 
 /* ---------- pairing token on the SD card ---------- */
@@ -211,6 +212,148 @@ static void zr_draw_list(Canvas* canvas, ZrApp* app) {
     }
 }
 
+/* ---------- media browser ---------- */
+
+/* Rows on a browser page: "< Previous" unless it's the first page, the items,
+ * then "More" if the node has more */
+typedef enum {
+    ZrRowPrevious,
+    ZrRowItem,
+    ZrRowMore,
+} ZrRowType;
+
+static uint8_t zr_browse_rows(const ZrBrowse* b) {
+    bool prev = b->offset > 0;
+    bool more = b->offset + b->count < b->total;
+    return b->count + (prev ? 1 : 0) + (more ? 1 : 0);
+}
+
+static ZrRowType zr_browse_row(const ZrBrowse* b, uint8_t row, uint8_t* item) {
+    if(b->offset > 0) {
+        if(row == 0) return ZrRowPrevious;
+        row--;
+    }
+    if(row < b->count) {
+        *item = row;
+        return ZrRowItem;
+    }
+    return ZrRowMore;
+}
+
+static void zr_draw_browser(Canvas* canvas, ZrApp* app) {
+    ZrBrowse* b = &app->proto.browse;
+    canvas_set_font(canvas, FontPrimary);
+    zr_draw_fit(canvas, 2, 9, b->title, b->loading ? 108 : 124);
+    if(b->loading) {
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 126, 1, AlignRight, AlignTop, "...");
+    }
+    canvas_draw_line(canvas, 0, 11, 127, 11);
+    canvas_set_font(canvas, FontSecondary);
+
+    if(b->error[0]) {
+        canvas_draw_str_aligned(canvas, 64, 30, AlignCenter, AlignCenter, b->error);
+        canvas_draw_str_aligned(canvas, 64, 46, AlignCenter, AlignCenter, "Back to return");
+        return;
+    }
+    if(b->loading && b->received == 0) {
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, "Loading...");
+        return;
+    }
+    uint8_t rows = zr_browse_rows(b);
+    if(rows == 0) {
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, "Nothing here");
+        return;
+    }
+    if(b->selected >= rows) b->selected = 0;
+    if(b->selected < app->browse_top) app->browse_top = b->selected;
+    if(b->selected >= app->browse_top + ZR_ROWS) app->browse_top = b->selected - ZR_ROWS + 1;
+    if(app->browse_top >= rows) app->browse_top = 0;
+
+    for(uint8_t r = 0; r < ZR_ROWS; r++) {
+        uint8_t row = app->browse_top + r;
+        if(row >= rows) break;
+        int y = ZR_LIST_TOP + r * ZR_ROW_HEIGHT;
+        if(row == b->selected) {
+            canvas_set_color(canvas, ColorBlack);
+            canvas_draw_box(canvas, 0, y, 123, ZR_ROW_HEIGHT);
+            canvas_set_color(canvas, ColorWhite);
+        }
+        uint8_t item = 0;
+        ZrRowType type = zr_browse_row(b, row, &item);
+        if(type == ZrRowPrevious) {
+            canvas_draw_str(canvas, 2, y + 8, "< Previous");
+        } else if(type == ZrRowMore) {
+            char more[24];
+            snprintf(
+                more,
+                sizeof(more),
+                "More (%lu left)",
+                (unsigned long)(b->total - b->offset - b->count));
+            canvas_draw_str(canvas, 2, y + 8, more);
+        } else {
+            const ZrBrowseItem* it = &b->items[item];
+            bool opens = it->flags & ZR_BROWSE_EXPANDABLE;
+            if(opens) canvas_draw_str_aligned(canvas, 121, y + 1, AlignRight, AlignTop, ">");
+            zr_draw_fit(canvas, 2, y + 8, it->name[0] ? it->name : "...", opens ? 110 : 118);
+        }
+        canvas_set_color(canvas, ColorBlack);
+    }
+    if(rows > ZR_ROWS) {
+        elements_scrollbar_pos(canvas, 127, ZR_LIST_TOP, 64 - ZR_LIST_TOP, b->selected, rows);
+    }
+}
+
+static void zr_browser_input(ZrApp* app, const InputEvent* input) {
+    ZrProto* proto = &app->proto;
+    ZrBrowse* b = &proto->browse;
+    bool press = input->type == InputTypeShort || input->type == InputTypeRepeat;
+    bool shortpress = input->type == InputTypeShort;
+
+    if((input->key == InputKeyBack || input->key == InputKeyLeft) && shortpress) {
+        zr_proto_browse_back(proto); // closes the browser at the top level
+        app->browse_top = 0;
+        return;
+    }
+    if(b->loading || b->error[0]) return;
+    uint8_t rows = zr_browse_rows(b);
+    if(rows == 0) return;
+
+    if(input->key == InputKeyUp && press) {
+        b->selected = b->selected == 0 ? rows - 1 : b->selected - 1;
+        return;
+    }
+    if(input->key == InputKeyDown && press) {
+        b->selected = b->selected + 1 >= rows ? 0 : b->selected + 1;
+        return;
+    }
+    if(!shortpress || (input->key != InputKeyOk && input->key != InputKeyRight)) return;
+
+    uint8_t item = 0;
+    ZrRowType type = zr_browse_row(b, b->selected, &item);
+    if(type == ZrRowPrevious) {
+        uint32_t offset = b->offset > ZR_BROWSE_PAGE ? b->offset - ZR_BROWSE_PAGE : 0;
+        zr_proto_browse_page(proto, offset);
+        app->browse_top = 0;
+    } else if(type == ZrRowMore) {
+        zr_proto_browse_page(proto, b->offset + b->count);
+        app->browse_top = 0;
+    } else {
+        const ZrBrowseItem* it = &b->items[item];
+        // OK plays what can be played; Right (or OK on a folder) opens it
+        bool play = input->key == InputKeyOk &&
+                    (it->flags & (ZR_BROWSE_PLAYABLE | ZR_BROWSE_COMMAND));
+        if(play) {
+            if(zr_proto_browse_play(proto, item)) {
+                notification_message(app->notifications, &sequence_blink_blue_10);
+            }
+        } else if(it->flags & ZR_BROWSE_EXPANDABLE) {
+            zr_proto_browse_enter(proto, item, b->selected);
+            app->browse_top = 0;
+        }
+    }
+}
+
 static void zr_draw_callback(Canvas* canvas, void* context) {
     ZrApp* app = context;
     furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
@@ -244,6 +387,8 @@ static void zr_draw_callback(Canvas* canvas, void* context) {
         canvas_draw_str(canvas, 2, 26, "No entities yet. Pick them");
         canvas_draw_str(canvas, 2, 36, "in Home Assistant: Zero");
         canvas_draw_str(canvas, 2, 46, "Remote > Configure.");
+    } else if(proto->browse.active) {
+        zr_draw_browser(canvas, app);
     } else {
         zr_draw_header(canvas, "online");
         zr_draw_list(canvas, app);
@@ -272,10 +417,14 @@ static void zr_move(ZrApp* app, int delta) {
 
 /* Returns false to exit */
 static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
-    if(input->key == InputKeyBack && input->type == InputTypeShort) return false;
-
     ZrProto* proto = &app->proto;
     bool in_list = proto->session == ZrSessionReady && proto->list_complete && proto->count > 0;
+    if(in_list && proto->browse.active) {
+        zr_browser_input(app, input);
+        return true;
+    }
+    if(input->key == InputKeyBack && input->type == InputTypeShort) return false;
+
     bool press = input->type == InputTypeShort || input->type == InputTypeRepeat;
 
     if(!in_list) {
@@ -295,6 +444,12 @@ static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
     } else if(input->key == InputKeyDown && press) {
         zr_move(app, 1);
     } else if(input->key == InputKeyOk && input->type == InputTypeShort) {
+        if(strcmp(proto->entities[app->selected].kind, "media_player") == 0) {
+            // A media player opens its library instead
+            zr_proto_browse_open(proto, app->selected);
+            app->browse_top = 0;
+            return true;
+        }
         action = "ok";
     } else if(input->key == InputKeyLeft && press) {
         action = "left";

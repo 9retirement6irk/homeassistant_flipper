@@ -10,9 +10,21 @@ Zero Remote turns a Flipper Zero into a remote for Home Assistant over Bluetooth
 | Up / Down | move through the list |
 | OK | toggle, run a scene or script, press a button, play/pause, lock/unlock |
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
+| OK on a media player | open its library (see below) |
 | Hold OK (waiting screen) | unpair |
 
 The Flipper can also show sensors and binary sensors, read-only.
+
+**Music.** OK on a media player opens its library, read from the player's own media browser. A Music Assistant player lists Playlists, Artists, Albums, Tracks, Radio stations, Podcasts and Audiobooks. Play / pause, Next and Previous sit at the top.
+
+| In the library | Does |
+|---|---|
+| Up / Down | move |
+| OK | play it, or open a folder |
+| Right | open it (marked `>`), e.g. an artist's albums or an album's tracks |
+| Left / Back | up one level; from the top, back to the entity list |
+
+Long lists come 20 at a time, with **More** and **< Previous** rows. Left and Right on a media player in the entity list still change the volume.
 
 ## Install
 

@@ -98,6 +98,13 @@ class FakeFlipper:
             lines.append(line)
         return lines
 
+    async def dump_browser(self) -> list[str]:
+        await self.test_command("#BDUMP")
+        lines = [await self.expect("#BSTATE")]
+        while (line := await self.expect("#")) != "#END":
+            lines.append(line)
+        return lines
+
     async def close(self) -> None:
         self.proc.stdin.close()
         await self.proc.wait()
@@ -278,3 +285,74 @@ def test_clean():
     assert clean("Café | Bar\nnext", 31) == "Cafe Bar next"
     assert clean("x" * 40, 10) == "xxxxxxxxx~"
     assert clean("21.5 °C", 15) == "21.5 C"
+
+
+def test_media_browser(host_flipper):
+    async def body(flipper, session, pin):
+        await session.authenticate(TOKEN)
+        requests = []
+        plays = []
+        session.on_browse = lambda *args: requests.append(args)
+        session.on_browse_play = lambda *args: plays.append(args)
+        await session.send_list(4, [("media_player", "idle", "Office"), ("light", "on", "Lamp")])
+
+        async def wait_for(lst, n):
+            async with asyncio.timeout(3):
+                while len(lst) < n:
+                    await asyncio.sleep(0.01)
+            return lst[-1]
+
+        await flipper.test_command("#BOPEN 1")  # the app only offers this on media players
+        assert await wait_for(requests, 1) == (4, 1, 0, 0)
+        await flipper.test_command("#BBACK")
+        assert await flipper.expect("#BBACK") == "#BBACK 0"  # top level: closes
+
+        await flipper.test_command("#BOPEN 0")
+        assert await wait_for(requests, 2) == (4, 0, 0, 0)
+        await session.send_browse_page(
+            0,
+            0,
+            4,
+            "Office",
+            [(0, "c", "Play / pause"), (0, "c", "Next"), (7, "e", "Playlists"), (8, "e", "Artists")],
+        )
+        dump = await flipper.dump_browser()
+        assert "active=1 loading=0 node=0 offset=0 total=4 count=4 depth=0 title=Office" in dump[0]
+        assert dump[1:] == ["#BI 0|0|4|Play / pause", "#BI 1|0|4|Next", "#BI 2|7|2|Playlists", "#BI 3|8|2|Artists"]
+
+        await flipper.test_command("#BPLAY 0")
+        assert await wait_for(plays, 1) == (4, 0, 0, 0)
+        await flipper.test_command("#BPLAY 2")  # a folder can't be played
+        assert await flipper.expect("#BFAIL")
+
+        await flipper.test_command("#BENTER 2")
+        assert await wait_for(requests, 3) == (4, 0, 7, 0)
+        names = [(0, "p", f"Playlist {i}") for i in range(20)]
+        await session.send_browse_page(7, 0, 45, "Playlists", names)
+        await flipper.test_command("#BPAGE 20")
+        assert await wait_for(requests, 4) == (4, 0, 7, 20)
+        # A late answer for the first page is ignored; the right one is taken
+        await session.send_browse_page(7, 0, 45, "Playlists", names)
+        await session.send_browse_page(7, 20, 45, "Playlists", [(0, "pe", "Mix | 1"), (12, "pe", "Mix 2")])
+        dump = await flipper.dump_browser()
+        assert "node=7 offset=20 total=45 count=2 depth=1" in dump[0]
+        assert dump[1:] == ["#BI 0|0|1|Mix 1", "#BI 1|12|3|Mix 2"]  # no child: not expandable
+
+        await flipper.test_command("#BPLAY 1")
+        assert await wait_for(plays, 2) == (4, 0, 7, 21)
+
+        await flipper.test_command("#BENTER 1")
+        assert await wait_for(requests, 5) == (4, 0, 12, 0)
+        await session.send_browse_error(12, 0, "Can't open this")
+        assert "loading=0 node=12 offset=0 total=0 count=0 depth=2" in (await flipper.dump_browser())[0]
+        assert "error=Can't open this" in (await flipper.dump_browser())[0]
+
+        await flipper.test_command("#BBACK")
+        assert await flipper.expect("#BBACK") == "#BBACK 1"
+        assert await wait_for(requests, 6) == (4, 0, 7, 20)  # back to the page it came from
+
+        # A new entity list (options changed) closes the browser
+        await session.send_list(5, [("light", "on", "Lamp")])
+        assert "active=0" in (await flipper.dump_browser())[0]
+
+    run(host_flipper, body, token=TOKEN)

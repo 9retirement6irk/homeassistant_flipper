@@ -39,7 +39,8 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 
-from .actions import command_for, display_state
+from .actions import Call, command_for, display_state
+from .browse import BrowseFailed, MediaBrowser, call_for
 from .const import (
     CONF_ENTITIES,
     CONF_TOKEN,
@@ -132,6 +133,7 @@ class ZeroRemoteDevice:
         self._unsub_states: CALLBACK_TYPE | None = None
         self._unsub_bluetooth: CALLBACK_TYPE | None = None
         self._unsub_poll: CALLBACK_TYPE | None = None
+        self._browser = MediaBrowser(hass)
         self.connected = False
 
     # ----- lifecycle -----
@@ -237,6 +239,9 @@ class ZeroRemoteDevice:
             return
 
         session.on_command = self._on_command
+        session.on_browse = self._on_browse
+        session.on_browse_play = self._on_browse_play
+        self._browser = MediaBrowser(self.hass)
         self._session = session
         try:
             await self._async_send_list()
@@ -325,6 +330,67 @@ class ZeroRemoteDevice:
 
     # ----- commands from the Flipper -----
 
+    def _entity_for(self, generation: int, idx: int) -> str | None:
+        if generation != self._generation or not 0 <= idx < len(self.entity_ids):
+            _LOGGER.debug("Ignoring a request for an old list")
+            return None
+        return self.entity_ids[idx]
+
+    def _run(self, call: Call, idx: int | None) -> None:
+        async def run() -> None:
+            try:
+                await self.hass.services.async_call(
+                    call.domain, call.service, call.data, blocking=True
+                )
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.warning("Zero Remote: %s.%s failed: %s", call.domain, call.service, err)
+            finally:
+                if idx is not None:
+                    # Scenes and buttons don't change state, so always answer
+                    self._send_state_soon(idx)
+
+        self.entry.async_create_background_task(self.hass, run(), "zero_remote command")
+
+    @callback
+    def _on_browse(self, generation: int, idx: int, node: int, offset: int) -> None:
+        entity_id = self._entity_for(generation, idx)
+        session = self._session
+        if entity_id is None or session is None:
+            return
+        browser = self._browser
+
+        async def send() -> None:
+            try:
+                try:
+                    title, total, items = await browser.async_page(entity_id, node, offset)
+                except BrowseFailed as err:
+                    await session.send_browse_error(node, offset, str(err))
+                    return
+                await session.send_browse_page(
+                    node,
+                    offset,
+                    total,
+                    title,
+                    [(item.child, item.flags, item.name) for item in items],
+                )
+            except (BleakError, TimeoutError, ZeroRemoteError) as err:
+                _LOGGER.debug("Sending a page to %s failed: %s", self.address, err)
+
+        self.entry.async_create_background_task(self.hass, send(), "zero_remote browse")
+
+    @callback
+    def _on_browse_play(self, generation: int, idx: int, node: int, position: int) -> None:
+        entity_id = self._entity_for(generation, idx)
+        if entity_id is None:
+            return
+        item = self._browser.item(entity_id, node, position)
+        call = call_for(entity_id, item) if item else None
+        if call is None:
+            _LOGGER.debug("Nothing to play at %s/%s", node, position)
+            return
+        _LOGGER.debug("%s: playing %s", entity_id, item.name)
+        self._run(call, idx)
+
     @callback
     def _on_command(self, generation: int, idx: int, action: str) -> None:
         if generation != self._generation or not 0 <= idx < len(self.entity_ids):
@@ -336,16 +402,4 @@ class ZeroRemoteDevice:
             self._send_state_soon(idx)  # clears the "..." on the Flipper
             return
         _LOGGER.debug("%s: %s -> %s.%s", entity_id, action, call.domain, call.service)
-
-        async def run() -> None:
-            try:
-                await self.hass.services.async_call(
-                    call.domain, call.service, call.data, blocking=True
-                )
-            except (HomeAssistantError, ValueError) as err:
-                _LOGGER.warning("Zero Remote: %s.%s failed: %s", call.domain, call.service, err)
-            finally:
-                # Scenes and buttons don't change state, so always answer
-                self._send_state_soon(idx)
-
-        self.entry.async_create_background_task(self.hass, run(), "zero_remote command")
+        self._run(call, idx)
