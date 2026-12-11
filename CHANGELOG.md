@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+- New: volume controls at the top of a media player's library: Volume up, Volume down, Mute/Unmute and a Set volume list (0–100%), offered as far as the player supports them. The current volume shows in the title.
+- Media players in the entity list now show their volume (e.g. `play 35%`, `idle 20%`, `pause mute`). Left/Right still turn them down/up.
+- Only the integration changed; the Flipper app stays at 0.5.
+
+
 ## 0.3.0 / HA Remote app 0.5 — 2026-12-10
 
 - New: HA Remote updates over Bluetooth. The Flipper offers a newer build on its own screen (OK to install, Back to skip), and a **HA Remote app** update entity in Home Assistant installs it remotely with progress. Builds come from GitHub releases, which now get a `.fap` per firmware attached automatically, and Home Assistant picks the one for the Flipper's firmware.

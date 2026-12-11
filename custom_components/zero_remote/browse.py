@@ -36,6 +36,8 @@ SELECT_DOMAINS = ("select", "input_select")
 CURRENT_MARK = "* "
 
 LIGHT_MENU = "zr_light"  # content_type of the light menu's folders
+VOLUME_MENU = "zr_volume"  # content_type of a player's "Set volume" folder
+VOLUME_STEPS = tuple(range(0, 101, 10))
 BRIGHTNESS_STEPS = (10, 25, 50, 75, 100)
 COLORS = (
     ("Red", (0, 100)),
@@ -192,9 +194,14 @@ class MediaBrowser:
             return
         component = self.hass.data.get(DATA_COMPONENT)
         entity = component.get_entity(node.entity_id) if component else None
+        if node.content_type == VOLUME_MENU:
+            node.items = self._volume_steps(node.entity_id)
+            return
         items: list[Item] = []
         if node.content_id is None:
             items.extend(Item(name, command=service) for name, service in COMMANDS)
+            if entity is not None:
+                items.extend(self._volume_items(node, entity.supported_features))
         if entity is None:
             if node.content_id is None:
                 node.items = items
@@ -225,6 +232,55 @@ class MediaBrowser:
                         )
                     )
         node.items = items
+
+    def _volume_level(self, entity_id: str) -> tuple[int | None, bool]:
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return None, False
+        level = state.attributes.get("volume_level")
+        percent = round(float(level) * 100) if isinstance(level, (int, float)) else None
+        return percent, bool(state.attributes.get("is_volume_muted"))
+
+    def _volume_items(self, node: Node, features: int) -> list[Item]:
+        """Volume controls under play/pause, next and previous."""
+        target = {"entity_id": node.entity_id}
+        percent, muted = self._volume_level(node.entity_id)
+        if percent is not None:
+            node.title = f"{node.title} {'mute' if muted else f'{percent}%'}"
+        items = []
+        if features & (MediaPlayerEntityFeature.VOLUME_STEP | MediaPlayerEntityFeature.VOLUME_SET):
+            items += [
+                Item("Volume up", call=Call("media_player", "volume_up", target)),
+                Item("Volume down", call=Call("media_player", "volume_down", target)),
+            ]
+        if features & MediaPlayerEntityFeature.VOLUME_MUTE:
+            items.append(
+                Item(
+                    "Unmute" if muted else "Mute",
+                    call=Call("media_player", "volume_mute", {**target, "is_volume_muted": not muted}),
+                )
+            )
+        if features & MediaPlayerEntityFeature.VOLUME_SET:
+            label = "Set volume" + (f" ({percent}%)" if percent is not None else "")
+            items.append(Item(label, expandable=True, content_type=VOLUME_MENU, content_id="volume"))
+        return items
+
+    def _volume_steps(self, entity_id: str) -> list[Item]:
+        percent, _ = self._volume_level(entity_id)
+        nearest = (
+            min(VOLUME_STEPS, key=lambda step: abs(step - percent)) if percent is not None else None
+        )
+        return [
+            Item(
+                (CURRENT_MARK if step == nearest else "") + f"{step}%",
+                call=Call(
+                    "media_player",
+                    "volume_set",
+                    {"entity_id": entity_id, "volume_level": step / 100},
+                ),
+            )
+            for step in VOLUME_STEPS
+        ]
 
     def _assign(self, entity_id: str, item: Item) -> None:
         if not item.expandable or item.child:

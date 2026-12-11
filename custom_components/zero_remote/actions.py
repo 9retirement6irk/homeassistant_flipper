@@ -73,8 +73,17 @@ def display_state(state: StateLike | None) -> str:
         target = attrs.get("temperature")
         if target is not None and value != "off":
             return f"{value} {_number(target)}"
-    elif domain == "media_player" and value in ("playing", "paused"):
-        return "play" if value == "playing" else "pause"
+    elif domain == "media_player":
+        # "play 35%": what it's doing and how loud
+        shown = {"playing": "play", "paused": "pause"}.get(value, value)
+        if value in ("off", "standby"):
+            return shown
+        if attrs.get("is_volume_muted"):
+            return f"{shown} mute"
+        level = attrs.get("volume_level")
+        if isinstance(level, (int, float)):
+            return f"{shown} {round(level * 100)}%"
+        return shown
     elif domain in ("sensor", "input_number"):
         unit = attrs.get("unit_of_measurement") or ""
         return f"{_number(value)}{unit}"
