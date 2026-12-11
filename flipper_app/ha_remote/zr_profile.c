@@ -122,7 +122,7 @@ typedef struct {
     uint16_t svc_handle;
     BleGattCharacteristicInstance chars[ZrCharCount];
     GapSvcEventHandler* event_handler;
-    ZrProfileRxCallback callback;
+    ZrProfileCallback callback;
     void* context;
 } BleProfileZr;
 
@@ -141,7 +141,13 @@ static BleEventAckStatus ble_profile_zr_event_handler(void* event, void* context
         (aci_gatt_attribute_modified_event_rp0*)blecore_evt->data;
     // Value handle is the declaration handle + 1, the CCCD + 2
     if(modified->Attr_Handle == zr->chars[ZrCharTx].handle + 2) {
-        return BleEventAckFlowEnable; // notifications switched on or off
+        // CCCD: bit 0 is "notifications on"
+        bool on = modified->Attr_Data_Length > 0 && (modified->Attr_Data[0] & 0x01);
+        if(zr->callback) {
+            zr->callback(
+                on ? ZrProfileEventSubscribed : ZrProfileEventUnsubscribed, NULL, 0, zr->context);
+        }
+        return BleEventAckFlowEnable;
     }
     if(modified->Attr_Handle != zr->chars[ZrCharRx].handle + 1) {
         return BleEventNotAck;
@@ -149,7 +155,8 @@ static BleEventAckStatus ble_profile_zr_event_handler(void* event, void* context
     // Long (prepared) writes arrive in order, so the bytes can be passed on as
     // they come; the line protocol puts them back together.
     if(zr->callback && modified->Attr_Data_Length > 0) {
-        zr->callback(modified->Attr_Data, modified->Attr_Data_Length, zr->context);
+        zr->callback(
+            ZrProfileEventData, modified->Attr_Data, modified->Attr_Data_Length, zr->context);
     }
     return BleEventAckFlowEnable;
 }
