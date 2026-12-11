@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 / HA Remote app 0.5 — 2026-12-10
+
+- New: HA Remote updates over Bluetooth. The Flipper offers a newer build on its own screen (OK to install, Back to skip), and a **HA Remote app** update entity in Home Assistant installs it remotely with progress. Builds come from GitHub releases, which now get a `.fap` per firmware attached automatically, and Home Assistant picks the one for the Flipper's firmware.
+- The transfer is checked with SHA-256. The app installs itself by restarting from a staging copy, and an update you skip is offered again the next time the app opens.
+
+
 ## 0.2.0 / HA Remote app 0.4 — 2026-12-10
 
 - New: music library on the Flipper. OK on a media player opens its library from the player's media browser. With Music Assistant, that's playlists, artists, albums, tracks, radio stations, podcasts and audiobooks, plus play/pause, next and previous. OK plays, Right opens, and long lists come 20 at a time. - New: OK on a select or input select opens a list of its options (the current one marked `*`). Picking one selects it.
