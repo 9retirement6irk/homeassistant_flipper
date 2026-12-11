@@ -9,9 +9,12 @@
 
 #define TAG "ZrProfile"
 
-/* Shown in Bluetooth scans. With a 128 bit service UUID in the same 31 byte
- * advertisement there is room for 8 characters at most. */
-#define ZR_ADV_NAME "HARemote"
+/* Shown in Bluetooth scans. The advertisement holds 31 bytes: the stack adds
+ * Flags (3) and TX power (3) itself, the 128 bit service UUID takes 18 and the
+ * name 2 + its length, so the name can be 5 characters at most. A longer one
+ * makes aci_gap_set_discoverable fail and the Flipper doesn't advertise at all. */
+#define ZR_ADV_NAME "HARmt"
+_Static_assert(3 + 3 + 18 + 2 + sizeof(ZR_ADV_NAME) - 1 <= 31, "advertisement too long");
 
 #define ZR_RX_LEN_MAX (64)
 

@@ -4,7 +4,7 @@ The Flipper is a BLE peripheral with one service. Home Assistant connects to it 
 
 | | UUID | |
 |---|---|---|
-| Service | `7a3e0001-5f2c-4c8b-9d1e-2b6f4a8c0e51` | advertised, with the name `HARemote` |
+| Service | `7a3e0001-5f2c-4c8b-9d1e-2b6f4a8c0e51` | advertised, with the name `HARmt` (the 31 byte advertisement has no room for more) |
 | RX | `7a3e0002-5f2c-4c8b-9d1e-2b6f4a8c0e51` | write, write without response; Home Assistant → Flipper |
 | TX | `7a3e0003-5f2c-4c8b-9d1e-2b6f4a8c0e51` | notify; Flipper → Home Assistant |
 

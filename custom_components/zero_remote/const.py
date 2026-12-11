@@ -4,6 +4,9 @@ from __future__ import annotations
 
 DOMAIN = "zero_remote"
 
+# What the Flipper is called in Home Assistant; it only advertises "HARmt"
+DEVICE_NAME = "HA Remote on Flipper"
+
 # Must match zr_profile.c in the Flipper app
 SERVICE_UUID = "7a3e0001-5f2c-4c8b-9d1e-2b6f4a8c0e51"
 RX_CHAR_UUID = "7a3e0002-5f2c-4c8b-9d1e-2b6f4a8c0e51"  # Home Assistant writes here
