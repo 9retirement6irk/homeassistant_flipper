@@ -35,6 +35,33 @@ Without HACS, copy `custom_components/zero_remote` into `config/custom_component
 2. Home Assistant discovers it. You can also go to Settings → Devices & services → **Add integration** → **Zero Remote**. Enter the PIN, then pick the entities to list.
 3. Change the entities later under **Configure**. A connected Flipper updates right away.
 
+## Ping the Flipper without an app (ESPHome)
+
+[`esphome/flipper_ping.yaml`](esphome/flipper_ping.yaml) is an ESPHome package that makes the Flipper beep, vibrate and flash, the same alert as the phone app's ping. Nothing needs to be open on the Flipper.
+
+Bluetooth proxies can't do this. The Flipper's built-in remote-control service only accepts pairing where you type the PIN it shows, and proxies have no way to type one. ESPHome's BLE client can, so this package pairs one ESP32 with the Flipper and then connects for a moment for each ping.
+
+1. Add the package to an ESP32 (esp-idf framework). A spare board is best. It also works on a proxy, which pauses scanning for a few seconds per ping.
+
+   ```yaml
+   substitutions:
+     flipper_mac: "80:E1:26:43:58:57"   # your Flipper's normal Bluetooth address
+   packages:
+     flipper_ping: !include flipper_ping.yaml
+   ```
+
+   The address is the Flipper's normal one, not the one HA Remote advertises. It shows in the phone app's device info, or in a Bluetooth scanner as `Flipper <name>`.
+2. Turn Bluetooth on on the Flipper (Settings → Bluetooth), disconnect the phone app, and press **Flipper pair** in Home Assistant. When the Flipper shows a PIN, type it into **Flipper PIN**. **Flipper status** says when it's paired.
+3. From then on, **Flipper ping** (or an automation that presses it) sets off the alert.
+
+**Several ESP32s:** you can put the package on several boards and pair each one with the Flipper. Don't press their ping buttons yourself, or every board that reaches the Flipper sets off its own alert. Use [`esphome/ping_flipper_script.yaml`](esphome/ping_flipper_script.yaml) as a Home Assistant script instead and call `script.ping_flipper` from automations. It pings through the board with the strongest **Flipper signal**. If that board can't get through, it tries the next one, and it stops as soon as one succeeds, so the Flipper alerts once.
+
+Limits:
+
+- It works within range of the paired ESP32s.
+- The Flipper takes one connection at a time, so pings fail while the phone app is connected.
+- HA Remote and other Bluetooth apps use a different address while they're open, so the ping can't reach the Flipper then.
+
 ## Notes
 
 - Proxies must be in active mode (`bluetooth_proxy: active: true`). While the app is open, it holds one of the proxy's three connection slots.
