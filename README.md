@@ -12,6 +12,7 @@ Zero Remote turns a Flipper Zero into a remote for Home Assistant over Bluetooth
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
 | OK on a media player | open its library (see below) |
 | OK on a select or input select | pick from its options (the current one is marked `*`) |
+| Hold OK on a light | brightness steps, colors and white temperatures (whatever the light supports) |
 | Hold OK (waiting screen) | unpair |
 
 The Flipper can also show sensors and binary sensors, read-only.
@@ -24,6 +25,13 @@ The Flipper can also show sensors and binary sensors, read-only.
 | OK | play it, or open a folder |
 | Right | open it (marked `>`), e.g. an artist's albums or an album's tracks |
 | Left / Back | up one level; from the top, back to the entity list |
+
+**Notifications, find and battery.** While HA Remote is open:
+
+- The **Notification** entity (`notify.send_message`) pops a message up on the Flipper with a beep, vibration and flash. It stays until you press a key.
+- The **Find Flipper** button keeps it alerting every few seconds for up to a minute.
+- **Battery** and **Charging** show its charge. The battery keeps its last value while the app is closed.
+- Sending a notification while the app is closed fails with a clear error rather than getting lost. For a ping that works with no app open, see the ESPHome section below.
 
 Long lists come 20 at a time, with **More** and **< Previous** rows. Left and Right on a media player in the entity list still change the volume.
 

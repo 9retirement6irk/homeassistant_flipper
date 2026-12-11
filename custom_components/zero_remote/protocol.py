@@ -21,6 +21,7 @@ NAME_MAX = 31  # ZR_NAME_MAX - 1
 STATE_MAX = 15
 KIND_MAX = 15
 LINE_MAX = 159  # ZR_LINE_MAX - 1
+NOTE_MAX = 119  # ZR_NOTE_TEXT_MAX - 1; with the title it still fits LINE_MAX
 DEFAULT_CHUNK = 20
 MAX_CHUNK = 64  # ZR_RX_LEN_MAX in zr_profile.c
 TIMEOUT = 10.0
@@ -118,6 +119,7 @@ class Session:
         self.on_command: CommandCallback | None = None
         self.on_browse: BrowseCallback | None = None
         self.on_browse_play: BrowseCallback | None = None
+        self.on_battery: Callable[[int, bool], None] | None = None
 
     # ----- transport -----
 
@@ -127,6 +129,8 @@ class Session:
                 self._handle_command(line)
             elif line.startswith(("BR|", "BP|")):
                 self._handle_browse(line)
+            elif line.startswith("BAT|"):
+                self._handle_battery(line)
             elif line == "PONG":
                 continue
             else:
@@ -225,8 +229,25 @@ class Session:
     async def send_browse_error(self, node: int, offset: int, message: str) -> None:
         await self.send(f"BX|{node}|{offset}|{clean(message, NAME_MAX)}")
 
+    async def send_notification(self, title: str, text: str, find: bool = False) -> None:
+        """Shown on the Flipper until a key is pressed; find keeps it alerting."""
+        await self.send(
+            f"N|{'f' if find else ''}|{clean(title, NAME_MAX)}|{clean(text, NOTE_MAX)}"
+        )
+
     async def ping(self) -> None:
         await self.send("PING")
+
+    def _handle_battery(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 3:
+            return
+        try:
+            percent, charging = int(fields[1]), fields[2] == "1"
+        except ValueError:
+            return
+        if self.on_battery and 0 <= percent <= 100:
+            self.on_battery(percent, charging)
 
     def _handle_browse(self, line: str) -> None:
         fields = line.split("|")

@@ -3,6 +3,9 @@
 ## 0.2.0 / HA Remote app 0.4 — 2026-12-10
 
 - New: music library on the Flipper. OK on a media player opens its library from the player's media browser. With Music Assistant, that's playlists, artists, albums, tracks, radio stations, podcasts and audiobooks, plus play/pause, next and previous. OK plays, Right opens, and long lists come 20 at a time. - New: OK on a select or input select opens a list of its options (the current one marked `*`). Picking one selects it.
+- New: holding OK on a light opens a menu with brightness steps, colors and white temperatures, offering only what that light supports.
+- New: a **Notification** entity and a **Find Flipper** button. While HA Remote is open, the Flipper shows the message with a beep, vibration and flash until a key is pressed; Find keeps alerting for up to a minute.
+- New: **Battery** and **Charging** sensors, reported by the app. The battery keeps its last value while the app is closed.
 - Both need the integration and the Flipper app updated.
 
 

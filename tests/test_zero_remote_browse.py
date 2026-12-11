@@ -282,3 +282,117 @@ def test_select_opens_as_its_options():
         assert (call.domain, call.data["option"]) == ("select", "high")
 
     run_in_hass(body)
+
+
+def test_light_menu():
+    async def body(hass):
+        from custom_components.zero_remote.browse import MediaBrowser, call_for
+
+        hass.states.async_set(
+            "light.lamp",
+            "on",
+            {
+                "friendly_name": "Lamp",
+                "brightness": 128,
+                "supported_color_modes": ["hs", "color_temp"],
+                "min_color_temp_kelvin": 2200,
+                "max_color_temp_kelvin": 6000,
+            },
+        )
+        browser = MediaBrowser(hass)
+        title, total, items = await browser.async_page("light.lamp", 0, 0)
+        assert title == "Lamp 50%"
+        assert [i.name for i in items] == [
+            "Turn off",
+            "Brightness 10%",
+            "Brightness 25%",
+            "Brightness 50%",
+            "Brightness 75%",
+            "Brightness 100%",
+            "Color",
+            "White",
+        ]
+        assert call_for("light.lamp", items[2]).data == {"entity_id": "light.lamp", "brightness_pct": 25}
+        assert items[6].flags == "e"
+
+        _, _, colors = await browser.async_page("light.lamp", items[6].child, 0)
+        blue = next(i for i in colors if i.name == "Blue")
+        assert call_for("light.lamp", blue).data == {"entity_id": "light.lamp", "hs_color": [240, 100]}
+
+        _, _, whites = await browser.async_page("light.lamp", items[7].child, 0)
+        assert whites[-1].name == "Daylight (6000K)"  # clamped to what the lamp can do
+        assert call_for("light.lamp", whites[0]).data["color_temp_kelvin"] == 2700
+
+        # On/off only: just the toggle
+        hass.states.async_set("light.plug", "off", {"supported_color_modes": ["onoff"]})
+        _, total, items = await browser.async_page("light.plug", 0, 0)
+        assert [i.name for i in items] == ["Turn on"]
+
+    run_in_hass(body)
+
+
+def test_full_setup_loads_every_platform(tmp_path):
+    """Set the integration up for real, with Bluetooth patched out."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from .conftest import ROOT
+
+    (tmp_path / "custom_components").symlink_to(ROOT / "custom_components")
+
+    async def main():
+        from homeassistant import config_entries, loader
+        from homeassistant.core import HomeAssistant
+        from homeassistant.exceptions import HomeAssistantError
+        from homeassistant.helpers import (
+            area_registry,
+            category_registry,
+            device_registry,
+            entity_registry,
+            floor_registry,
+            label_registry,
+        )
+
+        hass = HomeAssistant(str(tmp_path))
+        hass.config.skip_pip = True
+        loader.async_setup(hass)
+        for reg in (area_registry, floor_registry, label_registry, category_registry, device_registry, entity_registry):
+            await reg.async_load(hass)
+        hass.config_entries = config_entries.ConfigEntries(hass, {})
+        await hass.config_entries.async_initialize()
+        await hass.async_start()
+
+        from custom_components.zero_remote import device as device_mod
+
+        entry = make_entry(["light.lamp"])
+        with (
+            patch.object(device_mod.bluetooth, "async_register_callback", return_value=lambda: None),
+            patch.object(device_mod.bluetooth, "async_address_present", return_value=False),
+            patch("homeassistant.setup.async_process_deps_reqs", AsyncMock()),
+        ):
+            await hass.config_entries.async_add(entry)
+            await hass.async_block_till_done()
+            assert entry.state is config_entries.ConfigEntryState.LOADED, entry.reason
+
+            states = {s.entity_id: s for s in hass.states.async_all()}
+            names = {s.attributes.get("friendly_name") for s in states.values()}
+            for name in ("Connected", "Charging", "Battery", "Notification", "Find Flipper"):
+                assert any(n and n.endswith(name) for n in names), (name, names)
+
+            notify_id = next(e for e in states if e.startswith("notify."))
+            with pytest.raises(HomeAssistantError, match="isn't connected"):
+                await hass.services.async_call(
+                    "notify", "send_message", {"entity_id": notify_id, "message": "hi"}, blocking=True
+                )
+
+            entry.runtime_data._on_battery(64, True)
+            await hass.async_block_till_done()
+            battery = next(s for s in hass.states.async_all("sensor") if s.entity_id.endswith("battery"))
+            assert battery.state == "64"
+            charging = next(s for s in hass.states.async_all("binary_sensor") if s.entity_id.endswith("charging"))
+            assert charging.state == "on"
+
+            assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_stop(force=True)
+
+    asyncio.run(main())

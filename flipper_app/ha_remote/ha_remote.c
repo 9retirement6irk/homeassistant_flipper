@@ -9,6 +9,7 @@
 
 #include <furi.h>
 #include <furi_hal_bt.h>
+#include <furi_hal_power.h>
 #include <furi_hal_random.h>
 #include <bt/bt_service/bt.h>
 #include <gui/gui.h>
@@ -29,6 +30,10 @@
 #define ZR_LIST_TOP   (13)
 
 #define ZR_RX_BUFFER (1024)
+
+#define ZR_BATTERY_EVERY_MS (60 * 1000)
+#define ZR_FIND_EVERY_MS    (3 * 1000)
+#define ZR_FIND_FOR_MS      (60 * 1000)
 
 typedef enum {
     ZrEventTypeInput,
@@ -66,6 +71,13 @@ typedef struct {
     uint8_t selected;
     uint8_t top;
     uint8_t browse_top; // first row shown in the media browser
+
+    uint32_t battery_sent_at; // tick; 0 = not sent in this session
+    uint8_t battery_pct;
+    bool battery_charging;
+    uint32_t note_serial; // last notification alerted for
+    uint32_t note_started_at;
+    uint32_t note_alert_at; // last alert sound
 } ZrApp;
 
 /* ---------- pairing token on the SD card ---------- */
@@ -360,6 +372,15 @@ static void zr_browser_input(ZrApp* app, const InputEvent* input) {
     }
 }
 
+static void zr_draw_note(Canvas* canvas, const ZrNotification* note) {
+    canvas_set_font(canvas, FontPrimary);
+    zr_draw_fit(canvas, 2, 9, note->title[0] ? note->title : "Home Assistant", 124);
+    canvas_draw_line(canvas, 0, 11, 127, 11);
+    canvas_set_font(canvas, FontSecondary);
+    elements_text_box(canvas, 2, 13, 124, 40, AlignLeft, AlignTop, note->text, true);
+    canvas_draw_str_aligned(canvas, 126, 63, AlignRight, AlignBottom, "any key: OK");
+}
+
 static void zr_draw_callback(Canvas* canvas, void* context) {
     ZrApp* app = context;
     furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
@@ -367,7 +388,9 @@ static void zr_draw_callback(Canvas* canvas, void* context) {
     bool connected = app->link_up;
     canvas_clear(canvas);
 
-    if(!proto->paired) {
+    if(proto->note.active) {
+        zr_draw_note(canvas, &proto->note);
+    } else if(!proto->paired) {
         zr_draw_header(canvas, connected ? "linked" : "not paired");
         canvas_set_font(canvas, FontSecondary);
         canvas_draw_str(canvas, 2, 22, "Add Zero Remote in Home");
@@ -424,6 +447,13 @@ static void zr_move(ZrApp* app, int delta) {
 /* Returns false to exit */
 static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
     ZrProto* proto = &app->proto;
+    if(proto->note.active) {
+        // Any key dismisses a notification (and stops a find alert)
+        if(input->type == InputTypeShort || input->type == InputTypeLong) {
+            proto->note.active = false;
+        }
+        return true;
+    }
     bool in_list = proto->session == ZrSessionReady && proto->list_complete && proto->count > 0;
     if(in_list && proto->browse.active) {
         zr_browser_input(app, input);
@@ -449,6 +479,13 @@ static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
         zr_move(app, -1);
     } else if(input->key == InputKeyDown && press) {
         zr_move(app, 1);
+    } else if(
+        input->key == InputKeyOk && input->type == InputTypeLong &&
+        strcmp(proto->entities[app->selected].kind, "light") == 0) {
+        // Hold OK on a light: brightness and color menu
+        zr_proto_browse_open(proto, app->selected);
+        app->browse_top = 0;
+        return true;
     } else if(input->key == InputKeyOk && input->type == InputTypeShort) {
         const char* kind = proto->entities[app->selected].kind;
         if(strcmp(kind, "media_player") == 0 || zr_is_select(kind)) {
@@ -467,6 +504,46 @@ static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
         notification_message(app->notifications, &sequence_blink_blue_10);
     }
     return true;
+}
+
+/* ---------- battery and notifications, checked about once a second ---------- */
+
+static void zr_tick(ZrApp* app) {
+    ZrProto* proto = &app->proto;
+    uint32_t now = furi_get_tick();
+
+    if(proto->session != ZrSessionReady) {
+        app->battery_sent_at = 0;
+    } else {
+        uint8_t pct = furi_hal_power_get_pct();
+        bool charging = furi_hal_power_is_charging();
+        bool changed = pct != app->battery_pct || charging != app->battery_charging;
+        if(app->battery_sent_at == 0 || changed ||
+           now - app->battery_sent_at >= furi_ms_to_ticks(ZR_BATTERY_EVERY_MS)) {
+            if(zr_proto_battery(proto, pct, charging)) {
+                app->battery_sent_at = now ? now : 1;
+                app->battery_pct = pct;
+                app->battery_charging = charging;
+            }
+        }
+    }
+
+    ZrNotification* note = &proto->note;
+    if(note->active && note->serial != app->note_serial) {
+        app->note_serial = note->serial;
+        app->note_started_at = now;
+        app->note_alert_at = now;
+        notification_message(
+            app->notifications, note->find ? &sequence_audiovisual_alert : &sequence_success);
+        notification_message(app->notifications, &sequence_display_backlight_on);
+    } else if(note->active && note->find) {
+        if(now - app->note_started_at >= furi_ms_to_ticks(ZR_FIND_FOR_MS)) {
+            note->find = false; // give up after a minute; the message stays
+        } else if(now - app->note_alert_at >= furi_ms_to_ticks(ZR_FIND_EVERY_MS)) {
+            app->note_alert_at = now;
+            notification_message(app->notifications, &sequence_audiovisual_alert);
+        }
+    }
 }
 
 /* ---------- BLE start / stop ---------- */
@@ -532,7 +609,12 @@ int32_t ha_remote_app(void* p) {
     bool running = app->profile != NULL;
     ZrEvent event;
     while(running) {
-        if(furi_message_queue_get(app->queue, &event, FuriWaitForever) != FuriStatusOk) continue;
+        if(furi_message_queue_get(app->queue, &event, furi_ms_to_ticks(1000)) != FuriStatusOk) {
+            furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
+            zr_tick(app);
+            furi_mutex_release(app->mutex);
+            continue;
+        }
 
         furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
         switch(event.type) {
@@ -570,6 +652,7 @@ int32_t ha_remote_app(void* p) {
             }
             break;
         }
+        zr_tick(app);
         furi_mutex_release(app->mutex);
         view_port_update(app->view_port);
     }

@@ -135,6 +135,8 @@ class ZeroRemoteDevice:
         self._unsub_poll: CALLBACK_TYPE | None = None
         self._browser = MediaBrowser(hass)
         self.connected = False
+        self.battery: int | None = None
+        self.charging: bool | None = None
 
     # ----- lifecycle -----
 
@@ -241,6 +243,7 @@ class ZeroRemoteDevice:
         session.on_command = self._on_command
         session.on_browse = self._on_browse
         session.on_browse_play = self._on_browse_play
+        session.on_battery = self._on_battery
         self._browser = MediaBrowser(self.hass)
         self._session = session
         try:
@@ -327,6 +330,26 @@ class ZeroRemoteDevice:
                 _LOGGER.debug("Sending a state to %s failed: %s", self.address, err)
 
         self.entry.async_create_background_task(self.hass, send(), "zero_remote state")
+
+    # ----- battery and notifications -----
+
+    @callback
+    def _on_battery(self, percent: int, charging: bool) -> None:
+        self.battery = percent
+        self.charging = charging
+        async_dispatcher_send(self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id))
+
+    async def async_notify(self, title: str, text: str, find: bool = False) -> None:
+        session = self._session
+        if session is None or not session.ready:
+            raise HomeAssistantError(
+                "The Flipper isn't connected. Notifications reach it only while the "
+                "HA Remote app is open."
+            )
+        try:
+            await session.send_notification(title, text, find)
+        except (BleakError, TimeoutError, ZeroRemoteError) as err:
+            raise HomeAssistantError(f"Couldn't send to the Flipper: {err}") from err
 
     # ----- commands from the Flipper -----
 

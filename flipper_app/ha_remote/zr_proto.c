@@ -414,6 +414,15 @@ static void zr_handle_line(ZrProto* proto, char* line) {
         zr_send(proto, "PONG");
     } else if(cmd[0] == 'B') {
         zr_handle_browse(proto, cmd, f, n);
+    } else if(strcmp(cmd, "N") == 0) {
+        // N|<flags>|<title>|<text>; flags: f = keep alerting until a key is pressed
+        if(n < 4) return;
+        ZrNotification* note = &proto->note;
+        note->find = strchr(f[1], 'f') != NULL;
+        zr_copy(note->title, sizeof(note->title), f[2]);
+        zr_copy(note->text, sizeof(note->text), f[3]);
+        note->active = true;
+        note->serial++;
     }
 }
 
@@ -434,6 +443,14 @@ void zr_proto_feed(ZrProto* proto, const uint8_t* data, size_t len) {
             proto->line_overflow = true; // drop the whole line
         }
     }
+}
+
+bool zr_proto_battery(ZrProto* proto, uint8_t percent, bool charging) {
+    if(proto->session != ZrSessionReady) return false;
+    char out[24];
+    snprintf(out, sizeof(out), "BAT|%u|%u", percent, charging ? 1 : 0);
+    zr_send(proto, out);
+    return true;
 }
 
 bool zr_proto_command(ZrProto* proto, uint8_t index, const char* action) {

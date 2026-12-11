@@ -12,6 +12,8 @@
  *   #BPLAY <item>           play an item
  *   #BBACK                  up one level (or close)
  *   #BDUMP                  print the browser page
+ *   #BAT <percent> <0|1>    report the battery
+ *   #NOTE                   print the last notification
  * stdout: what the Flipper would notify, plus "#..." lines answering #DUMP
  * and "#TOKEN ..." whenever the token changes.
  */
@@ -101,6 +103,19 @@ int main(int argc, char** argv) {
                 if(!zr_proto_browse_page(&proto, (uint32_t)atol(line + 7))) printf("#BFAIL\n");
             } else if(strncmp(line, "#BPLAY ", 7) == 0) {
                 if(!zr_proto_browse_play(&proto, (uint8_t)atoi(line + 7))) printf("#BFAIL\n");
+            } else if(strncmp(line, "#BAT ", 5) == 0) {
+                unsigned pct, chg;
+                if(sscanf(line + 5, "%u %u", &pct, &chg) == 2) {
+                    if(!zr_proto_battery(&proto, (uint8_t)pct, chg)) printf("#BATFAIL\n");
+                }
+            } else if(strcmp(line, "#NOTE") == 0) {
+                printf(
+                    "#NOTE active=%d find=%d serial=%lu title=%s text=%s\n",
+                    proto.note.active,
+                    proto.note.find,
+                    (unsigned long)proto.note.serial,
+                    proto.note.title,
+                    proto.note.text);
             } else if(strcmp(line, "#BBACK") == 0) {
                 printf("#BBACK %d\n", zr_proto_browse_back(&proto));
             } else if(strcmp(line, "#BDUMP") == 0) {

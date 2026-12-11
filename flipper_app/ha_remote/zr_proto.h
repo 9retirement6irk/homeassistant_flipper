@@ -27,6 +27,8 @@
 #define ZR_BROWSE_EXPANDABLE (1 << 1) // has items of its own
 #define ZR_BROWSE_COMMAND    (1 << 2) // play/pause, next, previous
 
+#define ZR_NOTE_TEXT_MAX (120)
+
 typedef enum {
     ZrSessionIdle, // no Home Assistant connected, or it hasn't said hello
     ZrSessionHello, // we answered HELLO, waiting for AUTH
@@ -70,6 +72,14 @@ typedef struct {
 } ZrBrowse;
 
 typedef struct {
+    bool active; // shown until a key is pressed
+    bool find; // "find my Flipper": keep alerting
+    char title[ZR_NAME_MAX];
+    char text[ZR_NOTE_TEXT_MAX];
+    uint32_t serial; // bumps with each new notification
+} ZrNotification;
+
+typedef struct {
     /* Sends one message; the implementation adds the newline */
     void (*send)(void* ctx, const char* line);
     void (*random)(void* ctx, uint8_t* buf, size_t len);
@@ -96,6 +106,7 @@ typedef struct {
     ZrEntity entities[ZR_MAX_ENTITIES];
 
     ZrBrowse browse;
+    ZrNotification note;
 
     char line[ZR_LINE_MAX];
     size_t line_len;
@@ -127,6 +138,9 @@ bool zr_proto_browse_play(ZrProto* proto, uint8_t item);
 /** Up one level; returns false when the browser closed instead */
 bool zr_proto_browse_back(ZrProto* proto);
 void zr_proto_browse_close(ZrProto* proto);
+
+/** Report the battery (only sent in a ready session) */
+bool zr_proto_battery(ZrProto* proto, uint8_t percent, bool charging);
 
 /** Helpers, exposed for tests */
 void zr_hex_encode(const uint8_t* data, size_t len, char* out);

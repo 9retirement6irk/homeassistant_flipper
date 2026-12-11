@@ -5,22 +5,30 @@
       "user": {
         "title": "Pick your Flipper",
         "description": "Flippers that have the HA Remote app open and are in range of an adapter or a Bluetooth proxy in active mode.",
-        "data": { "address": "Flipper" }
+        "data": {
+          "address": "Flipper"
+        }
       },
       "pair": {
         "title": "Pair with {name}",
         "description": "Open the HA Remote app on the Flipper ({address}). It shows a 6 digit PIN; type it here.",
-        "data": { "pin": "PIN" }
+        "data": {
+          "pin": "PIN"
+        }
       },
       "entities": {
         "title": "Entities for the Flipper",
         "description": "Pick what the Flipper lists, in order. You can change this later under Configure.",
-        "data": { "entities": "Entities" }
+        "data": {
+          "entities": "Entities"
+        }
       },
       "reauth_confirm": {
         "title": "Pair the Flipper again",
         "description": "The Flipper ({address}) is no longer paired with Home Assistant. Open the HA Remote app; if it doesn't show a PIN, hold OK on the waiting screen to unpair it. Then type the PIN here.",
-        "data": { "pin": "PIN" }
+        "data": {
+          "pin": "PIN"
+        }
       }
     },
     "error": {
@@ -41,7 +49,9 @@
       "init": {
         "title": "Entities for the Flipper",
         "description": "Pick what the Flipper lists, in order. A connected Flipper updates right away.",
-        "data": { "entities": "Entities" }
+        "data": {
+          "entities": "Entities"
+        }
       }
     },
     "error": {
@@ -50,7 +60,27 @@
   },
   "entity": {
     "binary_sensor": {
-      "connected": { "name": "Connected" }
+      "connected": {
+        "name": "Connected"
+      },
+      "charging": {
+        "name": "Charging"
+      }
+    },
+    "sensor": {
+      "battery": {
+        "name": "Battery"
+      }
+    },
+    "notify": {
+      "notify": {
+        "name": "Notification"
+      }
+    },
+    "button": {
+      "find": {
+        "name": "Find Flipper"
+      }
     }
   }
 }

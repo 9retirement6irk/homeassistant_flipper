@@ -105,6 +105,10 @@ class FakeFlipper:
             lines.append(line)
         return lines
 
+    async def note(self) -> str:
+        await self.test_command("#NOTE")
+        return await self.expect("#NOTE ")
+
     async def close(self) -> None:
         self.proc.stdin.close()
         await self.proc.wait()
@@ -354,5 +358,29 @@ def test_media_browser(host_flipper):
         # A new entity list (options changed) closes the browser
         await session.send_list(5, [("light", "on", "Lamp")])
         assert "active=0" in (await flipper.dump_browser())[0]
+
+    run(host_flipper, body, token=TOKEN)
+
+
+def test_battery_and_notifications(host_flipper):
+    async def body(flipper, session, pin):
+        reports = []
+        session.on_battery = lambda pct, chg: reports.append((pct, chg))
+        await flipper.test_command("#BAT 80 0")  # before the handshake: not sent
+        assert await flipper.expect("#BATFAIL")
+        await session.authenticate(TOKEN)
+        await flipper.test_command("#BAT 76 1")
+        async with asyncio.timeout(3):
+            while not reports:
+                await asyncio.sleep(0.01)
+        assert reports == [(76, True)]
+
+        await session.send_notification("Washer", "Done | come get it " + "x" * 200)
+        note = await flipper.note()
+        assert "active=1 find=0 serial=1 title=Washer text=Done come get it xx" in note
+        assert len(note.split("text=")[1]) == 119
+
+        await session.send_notification("Find my Flipper", "Here I am", find=True)
+        assert "active=1 find=1 serial=2 title=Find my Flipper text=Here I am" in await flipper.note()
 
     run(host_flipper, body, token=TOKEN)

@@ -52,6 +52,13 @@ HA → PING      F → PONG
 
 The Flipper shows at most 48 entities.
 
+## Battery and notifications
+
+```
+F  → BAT|<percent>|<1 if charging, else 0>      after OK, on a change, and once a minute
+HA → N|<flags>|<title>|<text>                    shown until a key is pressed; flag f = keep alerting
+```
+
 ## Media browser
 
 Pressing OK on a media player opens its library. Home Assistant reads it from the player's own media browser, the one the Media panel shows. For a Music Assistant player, that means Artists, Albums, Tracks, Playlists, Radio stations, Podcasts and Audiobooks. The top level also has play/pause, next and previous.
@@ -64,6 +71,8 @@ HA → BE|<node>|<offset>
 HA → BX|<node>|<offset>|<message>                     instead, when it can't be opened
 F  → BP|<generation>|<entity index>|<node>|<position>  play item number <position> of <node>
 ```
+
+A light opens the same way, when OK is held, as a menu: toggle, brightness steps, then `Color` and `White` folders if the light supports them.
 
 A select or input_select opens the same way, as its options: each is playable, the current one starts with `* `, and playing one selects it. The Flipper then goes back to the entity list.
 
