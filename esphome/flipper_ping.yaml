@@ -1,0 +1,199 @@
+# Flipper ping for ESPHome
+#
+# Makes a Flipper Zero beep, vibrate and flash, the same alert as the phone
+# app's ping, without any app open on the Flipper. The ESP32 pairs with the
+# Flipper's own Bluetooth service once (you type the PIN the Flipper shows),
+# then connects for a moment for each ping.
+#
+# Use it as a package in an ESP32 device config:
+#
+#   substitutions:
+#     flipper_mac: "80:E1:26:43:58:57"   # your Flipper's normal Bluetooth address
+#   packages:
+#     flipper_ping: !include flipper_ping.yaml
+#
+# Requirements and limits:
+# - ESP32 with the esp-idf framework.
+# - The Flipper has Bluetooth on and is in its normal Bluetooth mode. HA Remote
+#   and other Bluetooth apps use a different address while they're open.
+# - The Flipper takes one connection at a time. While the phone app is
+#   connected, a ping can't get through.
+# - Works within range of this one ESP32.
+# - io_capability applies to the whole ESP32. A spare board is the safe home
+#   for this; on a Bluetooth proxy, scanning pauses for a few seconds per ping.
+#
+# Home Assistant entities: Flipper ping, Flipper pair, Flipper forget pairing
+# (buttons), Flipper PIN (text), Flipper status (text sensor) and Flipper signal
+# (sensor). With several ESP32s, ping through ping_flipper_script.yaml so only
+# the nearest one fires.
+
+substitutions:
+  flipper_mac: "80:E1:26:43:58:57"
+
+esp32_ble:
+  # The Flipper shows a PIN and the other side has to type it (passkey entry).
+  # keyboard_only is what lets the ESP32 do that; proxies can't.
+  io_capability: keyboard_only
+
+esp32_ble_tracker:
+
+ble_client:
+  - mac_address: ${flipper_mac}
+    id: flipper
+    # Connect only for a ping, so the phone app can still use the Flipper
+    auto_connect: false
+    on_passkey_request:
+      then:
+        - globals.set:
+            id: flipper_waiting_for_pin
+            value: "true"
+        - text_sensor.template.publish:
+            id: flipper_status
+            state: "Type the PIN the Flipper shows into Flipper PIN"
+    on_disconnect:
+      then:
+        - globals.set:
+            id: flipper_waiting_for_pin
+            value: "false"
+        - esp32_ble_tracker.start_scan:
+
+globals:
+  - id: flipper_waiting_for_pin
+    type: bool
+    initial_value: "false"
+  - id: flipper_send_ping
+    type: bool
+    initial_value: "false"
+
+text_sensor:
+  - platform: template
+    id: flipper_status
+    name: "Flipper status"
+    icon: mdi:dolphin
+
+# How well this ESP32 hears the Flipper's normal advertisements. With several
+# ESP32s paired, the Home Assistant script in ping_flipper_script.yaml uses it
+# to ping through the nearest one only. Unknown when not heard for a minute.
+sensor:
+  - platform: ble_rssi
+    mac_address: ${flipper_mac}
+    name: "Flipper signal"
+    icon: mdi:signal
+    filters:
+      - timeout:
+          timeout: 60s
+          value: !lambda return NAN;
+
+text:
+  - platform: template
+    id: flipper_pin
+    name: "Flipper PIN"
+    icon: mdi:form-textbox-password
+    mode: text
+    optimistic: true
+    min_length: 0
+    max_length: 6
+    initial_value: ""
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: return id(flipper_waiting_for_pin) && x.length() == 6;
+            then:
+              - globals.set:
+                  id: flipper_waiting_for_pin
+                  value: "false"
+              - ble_client.passkey_reply:
+                  id: flipper
+                  passkey: !lambda return (uint32_t) atoi(x.c_str());
+              - text_sensor.template.publish:
+                  id: flipper_status
+                  state: "PIN sent"
+
+button:
+  - platform: template
+    name: "Flipper ping"
+    icon: mdi:bell-ring
+    on_press:
+      - globals.set:
+          id: flipper_send_ping
+          value: "true"
+      - script.execute: flipper_session
+
+  - platform: template
+    name: "Flipper pair"
+    icon: mdi:link-variant
+    on_press:
+      - globals.set:
+          id: flipper_send_ping
+          value: "false"
+      - script.execute: flipper_session
+
+  - platform: template
+    name: "Flipper forget pairing"
+    icon: mdi:link-variant-off
+    entity_category: config
+    on_press:
+      - ble_client.remove_bond:
+          id: flipper
+      - text_sensor.template.publish:
+          id: flipper_status
+          state: "Pairing forgotten. Also forget this ESP32 on the Flipper: Settings > Bluetooth > Forget all paired devices"
+
+script:
+  - id: flipper_session
+    mode: single
+    then:
+      - text_sensor.template.publish:
+          id: flipper_status
+          state: "Connecting"
+      - esp32_ble_tracker.stop_scan:
+      - ble_client.connect: flipper
+      # The Flipper asks for encryption as soon as it's connected. With a saved
+      # pairing that's quick; the first time it waits for the PIN.
+      - wait_until:
+          condition:
+            lambda: return id(flipper).is_paired();
+          timeout: 90s
+      - if:
+          condition:
+            lambda: return id(flipper).is_paired();
+          then:
+            # The Flipper opens its RPC session once pairing completes
+            - delay: 700ms
+            - if:
+                condition:
+                  lambda: return id(flipper_send_ping);
+                then:
+                  # Length-delimited PB_Main { command_id: 1,
+                  #   system_play_audiovisual_alert_request: {} }
+                  - ble_client.ble_write:
+                      id: flipper
+                      service_uuid: 8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000
+                      characteristic_uuid: 19ed82ae-ed21-4c9d-4145-228e62fe0000
+                      value: [0x05, 0x08, 0x01, 0xB2, 0x02, 0x00]
+                  - text_sensor.template.publish:
+                      id: flipper_status
+                      state: "Pinged"
+                else:
+                  - text_sensor.template.publish:
+                      id: flipper_status
+                      state: "Paired"
+            - delay: 1s
+          else:
+            - text_sensor.template.publish:
+                id: flipper_status
+                state: "Couldn't pair or connect. Is Bluetooth on and the phone app disconnected?"
+      - ble_client.disconnect: flipper
+      - esp32_ble_tracker.start_scan:
+
+# If a connect attempt fails, the script stops early; make sure scanning resumes
+interval:
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            not:
+              script.is_running: flipper_session
+          then:
+            - esp32_ble_tracker.start_scan:

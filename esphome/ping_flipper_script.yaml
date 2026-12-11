@@ -1,0 +1,48 @@
+# Ping the Flipper through ONE ESP32: the one that hears it best right now.
+# If that one can't get through (Flipper busy, out of range), it tries the next
+# one, and stops as soon as one succeeds, so the Flipper never alerts twice.
+#
+# Add it under Settings > Automations & scenes > Scripts > Add script > Edit in
+# YAML, and list your ESP32s under `pingers`. The entity IDs come from the
+# flipper_ping.yaml package; replace "office_esp" with each device's name.
+# Then call script.ping_flipper from automations instead of pressing a
+# Flipper ping button directly.
+alias: Ping Flipper
+description: Pings the Flipper through the nearest paired ESP32 only.
+icon: mdi:bell-ring
+mode: single
+variables:
+  pingers:
+    - signal: sensor.office_esp_flipper_signal
+      button: button.office_esp_flipper_ping
+      status: sensor.office_esp_flipper_status
+    - signal: sensor.bedroom_esp_flipper_signal
+      button: button.bedroom_esp_flipper_ping
+      status: sensor.bedroom_esp_flipper_status
+  # Strongest signal first; ESP32s that haven't heard the Flipper go last
+  ordered: >-
+    {% set ns = namespace(items=[]) %}
+    {% for p in pingers %}
+      {% set ns.items = ns.items + [dict(p, rssi=states(p.signal) | float(-999))] %}
+    {% endfor %}
+    {{ ns.items | sort(attribute='rssi', reverse=true) | list }}
+sequence:
+  - repeat:
+      for_each: "{{ ordered }}"
+      sequence:
+        - action: button.press
+          target:
+            entity_id: "{{ repeat.item.button }}"
+        # The ESP32 says "Connecting" first, then how it went
+        - wait_template: "{{ is_state(repeat.item.status, 'Connecting') }}"
+          timeout: "00:00:10"
+          continue_on_timeout: true
+        - wait_template: "{{ not is_state(repeat.item.status, 'Connecting') }}"
+          timeout: "00:01:45"
+          continue_on_timeout: true
+        - if:
+            - condition: template
+              value_template: "{{ is_state(repeat.item.status, 'Pinged') }}"
+          then:
+            - stop: Pinged
+  - stop: No ESP32 could reach the Flipper
