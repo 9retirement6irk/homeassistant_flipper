@@ -42,13 +42,28 @@ class ZeroRemoteAppUpdate(ZeroRemoteEntity, UpdateEntity):
     @property
     def latest_version(self) -> str | None:
         device = self.device
+        if device.old_app:
+            newest = device.newest_known
+            return newest.version if newest else None
         if device.update_available:
             return device.latest.version
         return device.app_version
 
     @property
     def release_url(self) -> str | None:
-        return self.device.latest.release_url if self.device.latest else None
+        device = self.device
+        build = device.newest_known if device.old_app else device.latest
+        return build.release_url if build else None
+
+    @property
+    def release_summary(self) -> str | None:
+        if self.device.old_app:
+            return (
+                "The app on the Flipper is too old to update over Bluetooth. Copy the "
+                ".fap for your firmware from the release to apps/Bluetooth with qFlipper "
+                "once; after that, updates install from here or from the Flipper."
+            )
+        return None
 
     @property
     def in_progress(self) -> bool:

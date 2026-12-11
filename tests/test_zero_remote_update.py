@@ -117,3 +117,50 @@ def test_install_from_home_assistant_and_from_the_flipper():
             await device.async_install_update()
 
     run_in_hass(body)
+
+
+def test_old_app_without_a_version_report():
+    from .test_zero_remote_ha import FakeSession, make_entry, run_in_hass, settle
+
+    async def body(hass):
+        from homeassistant.exceptions import HomeAssistantError
+
+        from custom_components.zero_remote import device as device_mod
+        from custom_components.zero_remote.device import OLD_APP, ZeroRemoteDevice
+        from custom_components.zero_remote.update import ZeroRemoteAppUpdate
+        from custom_components.zero_remote.updater import parse_releases
+
+        device_mod.VERSION_WAIT = 0
+        device = ZeroRemoteDevice(hass, make_entry([]))
+        device.updates.async_refresh = AsyncMock()
+        device.updates.builds = parse_releases(RELEASES)
+        entry = device.entry
+        entry.runtime_data = device
+
+        # A 0.5 app reports in during the handshake: not "old"
+        session = FakeSession()
+        device._session = session
+        device._on_version("0.5", "Unleashed", 88, 30)
+        await device._async_expect_version(session)
+        assert device.app_version == "0.5" and not device.old_app
+
+        # A new connection with no report: 0.4 or older
+        session2 = FakeSession()
+        device._session = session2
+        await device._async_expect_version(session2)
+        await settle(hass)
+        assert device.app_version == OLD_APP and device.old_app
+        entity = ZeroRemoteAppUpdate(entry)
+        assert entity.installed_version == OLD_APP
+        assert entity.latest_version == "0.6"
+        assert "too old" in entity.release_summary
+        with pytest.raises(HomeAssistantError, match="qFlipper"):
+            await device.async_install_update()
+
+        # After copying 0.5 by hand, it reports again
+        device._on_version("0.5", "Unleashed", 88, 30)
+        await settle(hass)
+        assert not device.old_app and entity.latest_version == "0.6"
+        assert entity.release_summary is None
+
+    run_in_hass(body)

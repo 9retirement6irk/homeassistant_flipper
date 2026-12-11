@@ -69,6 +69,11 @@ RETRY_AFTER_AUTH = 300.0  # longer when it needs pairing again
 POLL_INTERVAL = timedelta(seconds=5)
 SEEN_WITHIN = 10.0  # seconds
 
+# HA Remote 0.4 and older don't report a version (and can't update over
+# Bluetooth); say so when nothing has come this long after connecting
+VERSION_WAIT = 10.0
+OLD_APP = "0.4 or older"
+
 
 async def _async_open(
     hass: HomeAssistant, address: str, name: str, disconnected=None
@@ -145,6 +150,7 @@ class ZeroRemoteDevice:
         self.firmware: tuple[str, int, int] | None = None  # origin, API major, minor
         self.latest: Build | None = None
         self.update_progress: int | None = None
+        self._version_from: Session | None = None  # the connection that last reported
         self._update_lock = asyncio.Lock()
 
     # ----- lifecycle -----
@@ -257,6 +263,7 @@ class ZeroRemoteDevice:
         session.on_update_request = self._on_update_request
         self._browser = MediaBrowser(self.hass)
         self._session = session
+        session.handle_early_reports()
         try:
             await self._async_send_list()
         except (BleakError, TimeoutError, ZeroRemoteError) as err:
@@ -265,6 +272,19 @@ class ZeroRemoteDevice:
             return
         _LOGGER.info("%s connected", self.entry.title)
         self._set_connected(True)
+        self.entry.async_create_background_task(
+            self.hass, self._async_expect_version(session), "zero_remote version"
+        )
+
+    async def _async_expect_version(self, session: Session) -> None:
+        await asyncio.sleep(VERSION_WAIT)
+        if self._session is session and self._version_from is not session:
+            _LOGGER.info(
+                "HA Remote on the Flipper didn't report a version: it's 0.4 or older and "
+                "can't update over Bluetooth. Copy 0.5 or newer once with qFlipper"
+            )
+            self.app_version = OLD_APP
+            await self.async_check_update()
 
     @callback
     def _on_disconnected(self, _client: Any) -> None:
@@ -345,7 +365,19 @@ class ZeroRemoteDevice:
     # ----- updating the HA Remote app -----
 
     @property
+    def old_app(self) -> bool:
+        return self.app_version == OLD_APP
+
+    @property
+    def newest_known(self) -> Build | None:
+        """For an app that can't say which firmware it's on: the newest build."""
+        builds = self.updates.builds
+        return max(builds, key=lambda b: version_key(b.version)) if builds else None
+
+    @property
     def update_available(self) -> bool:
+        if self.old_app:
+            return self.newest_known is not None
         return bool(
             self.latest
             and self.app_version
@@ -356,6 +388,7 @@ class ZeroRemoteDevice:
     def _on_version(self, app_version: str, origin: str, major: int, minor: int) -> None:
         self.app_version = app_version
         self.firmware = (origin, major, minor)
+        self._version_from = self._session
         self._signal()
         self.entry.async_create_background_task(
             self.hass, self.async_check_update(offer=True), "zero_remote update check"
@@ -392,6 +425,13 @@ class ZeroRemoteDevice:
             if session is None or not session.ready:
                 raise HomeAssistantError(
                     "The Flipper isn't connected. Open HA Remote on it to update."
+                )
+            if self.old_app:
+                raise HomeAssistantError(
+                    "HA Remote on the Flipper is 0.4 or older, which can't update over "
+                    "Bluetooth. Copy the .fap for your firmware from the latest GitHub "
+                    "release to apps/Bluetooth with qFlipper once; later updates then "
+                    "work from here."
                 )
             await self.async_check_update()
             build = self.latest

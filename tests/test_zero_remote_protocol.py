@@ -457,3 +457,25 @@ def test_app_update(host_flipper):
             await session.send_update("1.0", b"z" * 10, install=True)
 
     run(host_flipper, body, token=TOKEN)
+
+
+def test_reports_during_the_handshake_are_kept():
+    """VER and BAT can arrive right behind OK, before authenticate() resumes."""
+
+    async def main():
+        async def write(data):
+            pass
+
+        session = Session(write)
+        versions, battery = [], []
+        session.feed(b"VER|0.5|Unleashed|88|30\nBAT|85|0\n")
+        assert session._early  # held, not dropped
+        session.ready = True
+        session.on_version = lambda *a: versions.append(a)
+        session.on_battery = lambda *a: battery.append(a)
+        session.handle_early_reports()
+        assert versions == [("0.5", "Unleashed", 88, 30)] and battery == [(85, False)]
+        session.handle_early_reports()  # only once
+        assert len(versions) == 1
+
+    asyncio.run(main())
