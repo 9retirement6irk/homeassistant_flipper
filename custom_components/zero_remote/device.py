@@ -8,12 +8,14 @@ connection while the app stays open.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import logging
 import random
 import time
 from typing import Any
 
 from bleak.exc import BleakError
+from bluetooth_data_tools import monotonic_time_coarse
 from bleak_retry_connector import (
     BleakClientWithServiceCache,
     close_stale_connections_by_address,
@@ -32,7 +34,10 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 
 from .actions import command_for, display_state
 from .const import (
@@ -53,8 +58,14 @@ from .protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 
-RETRY_AFTER_ERROR = 15.0  # seconds before trying a Flipper that failed again
+RETRY_AFTER_ERROR = 5.0  # seconds before trying a Flipper that failed again
 RETRY_AFTER_AUTH = 300.0  # longer when it needs pairing again
+
+# Home Assistant only calls advertisement callbacks when an advertisement
+# changes, and the Flipper's never does: reopening the app sends exactly what it
+# sent last time. So also check now and then whether it was heard recently.
+POLL_INTERVAL = timedelta(seconds=5)
+SEEN_WITHIN = 10.0  # seconds
 
 
 async def _async_open(
@@ -120,6 +131,7 @@ class ZeroRemoteDevice:
         self._stopping = False
         self._unsub_states: CALLBACK_TYPE | None = None
         self._unsub_bluetooth: CALLBACK_TYPE | None = None
+        self._unsub_poll: CALLBACK_TYPE | None = None
         self.connected = False
 
     # ----- lifecycle -----
@@ -131,6 +143,9 @@ class ZeroRemoteDevice:
             bluetooth.BluetoothCallbackMatcher(address=self.address, connectable=True),
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
+        self._unsub_poll = async_track_time_interval(
+            self.hass, self._async_poll, POLL_INTERVAL, name="zero_remote poll"
+        )
         self._track_states()
         if bluetooth.async_address_present(self.hass, self.address, connectable=True):
             self._schedule_connect()
@@ -140,6 +155,9 @@ class ZeroRemoteDevice:
         if self._unsub_bluetooth:
             self._unsub_bluetooth()
             self._unsub_bluetooth = None
+        if self._unsub_poll:
+            self._unsub_poll()
+            self._unsub_poll = None
         if self._unsub_states:
             self._unsub_states()
             self._unsub_states = None
@@ -162,13 +180,25 @@ class ZeroRemoteDevice:
         service_info: bluetooth.BluetoothServiceInfoBleak,
         change: bluetooth.BluetoothChange,
     ) -> None:
+        if self._can_try_now():
+            self._schedule_connect()
+
+    @callback
+    def _async_poll(self, _now: Any = None) -> None:
+        """Connect if the Flipper was heard lately, whether or not its
+        advertisement changed."""
+        if not self._can_try_now():
+            return
+        info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if info is not None and monotonic_time_coarse() - info.time < SEEN_WITHIN:
+            self._schedule_connect()
+
+    def _can_try_now(self) -> bool:
         if self.connected or self._stopping:
-            return
+            return False
         if self._connect_task and not self._connect_task.done():
-            return
-        if time.monotonic() < self._retry_at:
-            return
-        self._schedule_connect()
+            return False
+        return time.monotonic() >= self._retry_at
 
     @callback
     def _schedule_connect(self) -> None:
