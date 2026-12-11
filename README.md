@@ -17,7 +17,7 @@ Zero Remote turns a Flipper Zero into a remote for Home Assistant over Bluetooth
 
 The Flipper can also show sensors and binary sensors, read-only.
 
-**Music.** OK on a media player opens its library, read from the player's own media browser. A Music Assistant player lists Playlists, Artists, Albums, Tracks, Radio stations, Podcasts and Audiobooks. Play / pause, Next and Previous sit at the top.
+**Music.** OK on a media player opens its library, read from the player's own media browser. A Music Assistant player lists Playlists, Artists, Albums, Tracks, Radio stations, Podcasts and Audiobooks. Play / pause, Next and Previous sit at the top, followed by **Volume up**, **Volume down**, **Mute** and a **Set volume** list (0–100% in steps of 10), as far as the player supports them. The title shows the current volume.
 
 | In the library | Does |
 |---|---|
@@ -33,7 +33,7 @@ The Flipper can also show sensors and binary sensors, read-only.
 - **Battery** and **Charging** show its charge. The battery keeps its last value while the app is closed.
 - Sending a notification while the app is closed fails with a clear error rather than getting lost. For a ping that works with no app open, see the ESPHome section below.
 
-Long lists come 20 at a time, with **More** and **< Previous** rows. Left and Right on a media player in the entity list still change the volume.
+Long lists come 20 at a time, with **More** and **< Previous** rows. In the entity list, a media player shows its state and volume (e.g. `play 35%`), and Left and Right turn it down and up.
 
 ## Install
 

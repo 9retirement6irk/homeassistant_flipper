@@ -396,3 +396,61 @@ def test_full_setup_loads_every_platform(tmp_path):
         await hass.async_stop(force=True)
 
     asyncio.run(main())
+
+
+def test_player_volume_controls():
+    async def body(hass):
+        from homeassistant.components.media_player import MediaPlayerEntityFeature as F
+
+        from custom_components.zero_remote.browse import MediaBrowser, call_for
+
+        player = fake_player()
+        player.supported_features = F.BROWSE_MEDIA | F.VOLUME_SET | F.VOLUME_STEP | F.VOLUME_MUTE
+        with_player(hass, player)
+        hass.states.async_set(
+            "media_player.office",
+            "playing",
+            {"friendly_name": "Office", "volume_level": 0.34, "is_volume_muted": False},
+        )
+        browser = MediaBrowser(hass)
+        title, _, items = await browser.async_page("media_player.office", 0, 0)
+        assert title == "Office 34%"
+        names = [i.name for i in items]
+        assert names[:7] == [
+            "Play / pause",
+            "Next",
+            "Previous",
+            "Volume up",
+            "Volume down",
+            "Mute",
+            "Set volume (34%)",
+        ]
+        assert names[7] == "Playlists"  # the library follows
+        assert call_for("media_player.office", items[3]).service == "volume_up"
+        assert call_for("media_player.office", items[5]).data == {
+            "entity_id": "media_player.office",
+            "is_volume_muted": True,
+        }
+
+        _, total, steps = await browser.async_page("media_player.office", items[6].child, 0)
+        assert total == 11 and steps[3].name == "* 30%" and steps[0].name == "0%"
+        call = call_for("media_player.office", steps[7])
+        assert (call.service, call.data["volume_level"]) == ("volume_set", 0.7)
+
+        # Muted: offers Unmute
+        hass.states.async_set(
+            "media_player.office",
+            "playing",
+            {"friendly_name": "Office", "volume_level": 0.34, "is_volume_muted": True},
+        )
+        title, _, items = await browser.async_page("media_player.office", 0, 0)
+        assert title == "Office mute" and items[5].name == "Unmute"
+
+        # Step only (no set): up/down, no Set volume folder
+        player.supported_features = F.BROWSE_MEDIA | F.VOLUME_STEP
+        _, _, items = await browser.async_page("media_player.office", 0, 0)
+        names = [i.name for i in items]
+        assert "Volume up" in names and "Mute" not in names
+        assert not any(n.startswith("Set volume") for n in names)
+
+    run_in_hass(body)
