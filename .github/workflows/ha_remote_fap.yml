@@ -1,0 +1,42 @@
+name: "HA Remote: build the Flipper app"
+on:
+  push:
+    paths: ["flipper_app/ha_remote/**", ".github/workflows/ha_remote_fap.yml"]
+  pull_request:
+    paths: ["flipper_app/ha_remote/**", ".github/workflows/ha_remote_fap.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - firmware: official
+            sdk-channel: release
+            sdk-index-url: https://update.flipperzero.one/firmware/directory.json
+          - firmware: official
+            sdk-channel: dev
+            sdk-index-url: https://update.flipperzero.one/firmware/directory.json
+          - firmware: unleashed
+            sdk-channel: release
+            sdk-index-url: https://up.unleashedflip.com/directory.json
+          - firmware: unleashed
+            sdk-channel: dev
+            sdk-index-url: https://up.unleashedflip.com/directory.json
+    name: "ufbt: ${{ matrix.firmware }} ${{ matrix.sdk-channel }}"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with ufbt
+        uses: flipperdevices/flipperzero-ufbt-action@v0.1
+        id: build-app
+        with:
+          sdk-channel: ${{ matrix.sdk-channel }}
+          sdk-index-url: ${{ matrix.sdk-index-url }}
+          app-dir: flipper_app/ha_remote
+      - name: Upload the .fap
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha_remote-${{ matrix.firmware }}-${{ steps.build-app.outputs.suffix }}
+          path: ${{ steps.build-app.outputs.fap-artifacts }}

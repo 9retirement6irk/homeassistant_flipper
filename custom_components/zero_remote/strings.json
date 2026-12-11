@@ -1,0 +1,56 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Pick your Flipper",
+        "description": "Flippers that have the HA Remote app open and are in range of an adapter or a Bluetooth proxy in active mode.",
+        "data": { "address": "Flipper" }
+      },
+      "pair": {
+        "title": "Pair with {name}",
+        "description": "Open the HA Remote app on the Flipper ({address}). It shows a 6 digit PIN; type it here.",
+        "data": { "pin": "PIN" }
+      },
+      "entities": {
+        "title": "Entities for the Flipper",
+        "description": "Pick what the Flipper lists, in order. You can change this later under Configure.",
+        "data": { "entities": "Entities" }
+      },
+      "reauth_confirm": {
+        "title": "Pair the Flipper again",
+        "description": "The Flipper ({address}) is no longer paired with Home Assistant. Open the HA Remote app; if it doesn't show a PIN, hold OK on the waiting screen to unpair it. Then type the PIN here.",
+        "data": { "pin": "PIN" }
+      }
+    },
+    "error": {
+      "invalid_pin": "That's not the PIN on the Flipper's screen. After 3 wrong tries the Flipper shows a new one.",
+      "already_paired": "The Flipper is paired with something else. Hold OK on its waiting screen to unpair it, then try again.",
+      "cannot_connect": "Couldn't reach the Flipper. Keep the HA Remote app open, and keep the Flipper near an adapter or a Bluetooth proxy in active mode.",
+      "too_many": "The Flipper can list up to 48 entities.",
+      "unknown": "Unexpected error, see the log."
+    },
+    "abort": {
+      "already_configured": "This Flipper is already set up.",
+      "no_devices_found": "No Flipper running the HA Remote app was found. Open the app and make sure a Bluetooth proxy in active mode is nearby.",
+      "reauth_successful": "The Flipper is paired again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Entities for the Flipper",
+        "description": "Pick what the Flipper lists, in order. A connected Flipper updates right away.",
+        "data": { "entities": "Entities" }
+      }
+    },
+    "error": {
+      "too_many": "The Flipper can list up to 48 entities."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connected": { "name": "Connected" }
+    }
+  }
+}

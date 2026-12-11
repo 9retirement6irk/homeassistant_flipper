@@ -1,0 +1,321 @@
+"""The BLE link to one Flipper running the HA Remote app.
+
+Home Assistant connects whenever the Flipper advertises (the app is open),
+through whichever adapter or Bluetooth proxy hears it best, and keeps the
+connection while the app stays open.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from typing import Any
+
+from bleak.exc import BleakError
+from bleak_retry_connector import (
+    BleakClientWithServiceCache,
+    close_stale_connections_by_address,
+    establish_connection,
+)
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_ADDRESS
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_state_change_event
+
+from .actions import command_for, display_state
+from .const import (
+    CONF_ENTITIES,
+    CONF_TOKEN,
+    MAX_ENTITIES,
+    RX_CHAR_UUID,
+    SIGNAL_CONNECTION,
+    TX_CHAR_UUID,
+)
+from .protocol import (
+    AlreadyPairedError,
+    AuthError,
+    NotPairedError,
+    Session,
+    ZeroRemoteError,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+RETRY_AFTER_ERROR = 15.0  # seconds before trying a Flipper that failed again
+RETRY_AFTER_AUTH = 300.0  # longer when it needs pairing again
+
+
+async def _async_open(
+    hass: HomeAssistant, address: str, name: str, disconnected=None
+) -> tuple[BleakClientWithServiceCache, Session]:
+    """Connect, subscribe to TX and return the client and a fresh session."""
+    ble_device = bluetooth.async_ble_device_from_address(hass, address, connectable=True)
+    if ble_device is None:
+        raise ZeroRemoteError(
+            "No adapter or Bluetooth proxy that can connect sees the Flipper. "
+            "Is the HA Remote app open, and is a proxy in active mode nearby?"
+        )
+    client = await establish_connection(
+        BleakClientWithServiceCache,
+        ble_device,
+        name,
+        disconnected_callback=disconnected,
+        max_attempts=3,
+    )
+    try:
+
+        async def write(data: bytes) -> None:
+            await client.write_gatt_char(RX_CHAR_UUID, data, response=True)
+
+        session = Session(write, chunk_size=(client.mtu_size or 23) - 3)
+
+        def on_notify(_sender: Any, data: bytearray) -> None:
+            session.feed(bytes(data))
+
+        await client.start_notify(TX_CHAR_UUID, on_notify)
+    except BaseException:
+        await client.disconnect()
+        raise
+    return client, session
+
+
+async def async_pair(hass: HomeAssistant, address: str, pin: str, token: bytes) -> None:
+    """Pair with a Flipper that shows a PIN: used by the config flow."""
+    await close_stale_connections_by_address(address)
+    client, session = await _async_open(hass, address, "Zero Remote pairing")
+    try:
+        await session.pair(pin, token)
+        await session.authenticate(token)  # check it took
+    finally:
+        await client.disconnect()
+
+
+class ZeroRemoteDevice:
+    """Keeps one Flipper connected and in sync with the chosen entities."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.address: str = entry.data[CONF_ADDRESS]
+        self._token = bytes.fromhex(entry.data[CONF_TOKEN])
+        self.entity_ids: list[str] = list(entry.options.get(CONF_ENTITIES, []))[:MAX_ENTITIES]
+
+        self._client: BleakClientWithServiceCache | None = None
+        self._session: Session | None = None
+        self._connect_task: asyncio.Task | None = None
+        self._retry_at = 0.0
+        self._generation = random.randint(1, 1_000_000)
+        self._stopping = False
+        self._unsub_states: CALLBACK_TYPE | None = None
+        self._unsub_bluetooth: CALLBACK_TYPE | None = None
+        self.connected = False
+
+    # ----- lifecycle -----
+
+    async def async_start(self) -> None:
+        self._unsub_bluetooth = bluetooth.async_register_callback(
+            self.hass,
+            self._async_on_advertisement,
+            bluetooth.BluetoothCallbackMatcher(address=self.address, connectable=True),
+            bluetooth.BluetoothScanningMode.ACTIVE,
+        )
+        self._track_states()
+        if bluetooth.async_address_present(self.hass, self.address, connectable=True):
+            self._schedule_connect()
+
+    async def async_stop(self) -> None:
+        self._stopping = True
+        if self._unsub_bluetooth:
+            self._unsub_bluetooth()
+            self._unsub_bluetooth = None
+        if self._unsub_states:
+            self._unsub_states()
+            self._unsub_states = None
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+        await self._async_disconnect()
+
+    async def async_update_entities(self, entity_ids: list[str]) -> None:
+        """The options changed: follow the new entities and resend the list."""
+        self.entity_ids = list(entity_ids)[:MAX_ENTITIES]
+        self._track_states()
+        if self._session and self._session.ready:
+            await self._async_send_list()
+
+    # ----- connecting -----
+
+    @callback
+    def _async_on_advertisement(
+        self,
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        change: bluetooth.BluetoothChange,
+    ) -> None:
+        if self.connected or self._stopping:
+            return
+        if self._connect_task and not self._connect_task.done():
+            return
+        if time.monotonic() < self._retry_at:
+            return
+        self._schedule_connect()
+
+    @callback
+    def _schedule_connect(self) -> None:
+        self._connect_task = self.entry.async_create_background_task(
+            self.hass, self._async_connect(), f"zero_remote connect {self.address}"
+        )
+
+    async def _async_connect(self) -> None:
+        try:
+            client, session = await _async_open(
+                self.hass, self.address, self.entry.title, self._on_disconnected
+            )
+        except (BleakError, TimeoutError, ZeroRemoteError) as err:
+            _LOGGER.debug("Can't connect to %s: %s", self.address, err)
+            self._retry_at = time.monotonic() + RETRY_AFTER_ERROR
+            return
+
+        self._client = client
+        try:
+            await session.authenticate(self._token)
+        except (NotPairedError, AuthError, AlreadyPairedError) as err:
+            _LOGGER.warning(
+                "%s is no longer paired with Home Assistant (%s); "
+                "re-pair it from the integration",
+                self.entry.title,
+                err.__class__.__name__,
+            )
+            self._retry_at = time.monotonic() + RETRY_AFTER_AUTH
+            await self._async_disconnect()
+            self.entry.async_start_reauth(self.hass)
+            return
+        except (BleakError, TimeoutError, ZeroRemoteError) as err:
+            _LOGGER.debug("Handshake with %s failed: %s", self.address, err)
+            self._retry_at = time.monotonic() + RETRY_AFTER_ERROR
+            await self._async_disconnect()
+            return
+
+        session.on_command = self._on_command
+        self._session = session
+        try:
+            await self._async_send_list()
+        except (BleakError, TimeoutError, ZeroRemoteError) as err:
+            _LOGGER.debug("Sending the list to %s failed: %s", self.address, err)
+            await self._async_disconnect()
+            return
+        _LOGGER.info("%s connected", self.entry.title)
+        self._set_connected(True)
+
+    @callback
+    def _on_disconnected(self, _client: Any) -> None:
+        _LOGGER.debug("%s disconnected", self.address)
+        self._client = None
+        self._session = None
+        self._set_connected(False)
+
+    async def _async_disconnect(self) -> None:
+        client, self._client = self._client, None
+        self._session = None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except BleakError:
+                pass
+        self._set_connected(False)
+
+    @callback
+    def _set_connected(self, connected: bool) -> None:
+        if connected == self.connected:
+            return
+        self.connected = connected
+        async_dispatcher_send(self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id))
+
+    # ----- entities -----
+
+    def _items(self) -> list[tuple[str, str, str]]:
+        items = []
+        for entity_id in self.entity_ids:
+            state = self.hass.states.get(entity_id)
+            name = entity_id
+            if state is not None:
+                name = state.attributes.get("friendly_name") or entity_id
+            items.append((entity_id.split(".", 1)[0], display_state(state), name))
+        return items
+
+    async def _async_send_list(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        self._generation = self._generation % 0xFFFFFF + 1
+        await session.send_list(self._generation, self._items())
+
+    @callback
+    def _track_states(self) -> None:
+        if self._unsub_states:
+            self._unsub_states()
+            self._unsub_states = None
+        if self.entity_ids:
+            self._unsub_states = async_track_state_change_event(
+                self.hass, self.entity_ids, self._on_state_changed
+            )
+
+    @callback
+    def _on_state_changed(self, event: Event[EventStateChangedData]) -> None:
+        entity_id = event.data["entity_id"]
+        if entity_id not in self.entity_ids:
+            return
+        self._send_state_soon(self.entity_ids.index(entity_id))
+
+    @callback
+    def _send_state_soon(self, idx: int) -> None:
+        session = self._session
+        if session is None or not session.ready:
+            return
+        entity_id = self.entity_ids[idx]
+        state_text = display_state(self.hass.states.get(entity_id))
+
+        async def send() -> None:
+            try:
+                await session.send_state(idx, state_text)
+            except (BleakError, TimeoutError, ZeroRemoteError) as err:
+                _LOGGER.debug("Sending a state to %s failed: %s", self.address, err)
+
+        self.entry.async_create_background_task(self.hass, send(), "zero_remote state")
+
+    # ----- commands from the Flipper -----
+
+    @callback
+    def _on_command(self, generation: int, idx: int, action: str) -> None:
+        if generation != self._generation or not 0 <= idx < len(self.entity_ids):
+            _LOGGER.debug("Ignoring a command for an old list")
+            return
+        entity_id = self.entity_ids[idx]
+        call = command_for(entity_id, self.hass.states.get(entity_id), action)
+        if call is None:
+            self._send_state_soon(idx)  # clears the "..." on the Flipper
+            return
+        _LOGGER.debug("%s: %s -> %s.%s", entity_id, action, call.domain, call.service)
+
+        async def run() -> None:
+            try:
+                await self.hass.services.async_call(
+                    call.domain, call.service, call.data, blocking=True
+                )
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.warning("Zero Remote: %s.%s failed: %s", call.domain, call.service, err)
+            finally:
+                # Scenes and buttons don't change state, so always answer
+                self._send_state_soon(idx)
+
+        self.entry.async_create_background_task(self.hass, run(), "zero_remote command")

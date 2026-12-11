@@ -1,0 +1,4 @@
+__pycache__/
+.pytest_cache/
+flipper_app/ha_remote/dist/
+flipper_app/ha_remote/.vscode/

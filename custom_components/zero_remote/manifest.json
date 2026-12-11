@@ -1,0 +1,19 @@
+{
+  "domain": "zero_remote",
+  "name": "Zero Remote",
+  "bluetooth": [
+    {
+      "connectable": true,
+      "service_uuid": "7a3e0001-5f2c-4c8b-9d1e-2b6f4a8c0e51"
+    }
+  ],
+  "codeowners": ["@9retirement6irk"],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/9retirement6irk/homeassistant_flipper",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/9retirement6irk/homeassistant_flipper/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

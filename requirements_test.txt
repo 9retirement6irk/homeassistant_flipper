@@ -1,0 +1,12 @@
+pytest
+homeassistant
+# Home Assistant's bluetooth integration and its libraries
+bleak
+bleak-retry-connector
+bluetooth-adapters
+bluetooth-auto-recovery
+bluetooth-data-tools
+dbus-fast
+habluetooth
+aiousbwatcher
+pyserial

@@ -1,0 +1,408 @@
+/**
+ * HA Remote: control Home Assistant entities from the Flipper over BLE.
+ * Home Assistant connects to the Flipper through any Bluetooth proxy, pushes
+ * the entities picked in the integration's options, and acts on the buttons
+ * pressed here.
+ */
+#include "zr_profile.h"
+#include "zr_proto.h"
+
+#include <furi.h>
+#include <furi_hal_bt.h>
+#include <furi_hal_random.h>
+#include <bt/bt_service/bt.h>
+#include <gui/gui.h>
+#include <gui/elements.h>
+#include <notification/notification_messages.h>
+#include <storage/storage.h>
+
+#include <string.h>
+
+#define TAG "HARemote"
+
+#define ZR_DATA_DIR   STORAGE_APP_DATA_PATH_PREFIX
+#define ZR_TOKEN_PATH APP_DATA_PATH("pairing.txt")
+#define ZR_KEYS_PATH  APP_DATA_PATH(".bt.keys")
+
+#define ZR_ROWS       (5)
+#define ZR_ROW_HEIGHT (10)
+#define ZR_LIST_TOP   (13)
+
+#define ZR_RX_BUFFER (1024)
+
+typedef enum {
+    ZrEventTypeInput,
+    ZrEventTypeRx,
+    ZrEventTypeBtStatus,
+} ZrEventType;
+
+typedef struct {
+    ZrEventType type;
+    union {
+        InputEvent input;
+        BtStatus bt_status;
+    };
+} ZrEvent;
+
+typedef struct {
+    Gui* gui;
+    ViewPort* view_port;
+    FuriMessageQueue* queue;
+    FuriMutex* mutex; // guards proto and the selection, read by the draw callback
+    NotificationApp* notifications;
+    Storage* storage;
+
+    Bt* bt;
+    BtStatus bt_status;
+    FuriHalBleProfileBase* profile;
+    BleProfileZrParams profile_params;
+    FuriStreamBuffer* rx;
+
+    ZrProto proto;
+    uint8_t selected;
+    uint8_t top;
+} ZrApp;
+
+/* ---------- pairing token on the SD card ---------- */
+
+static void zr_token_save(ZrApp* app, bool paired, const uint8_t* token) {
+    if(!paired) {
+        storage_simply_remove(app->storage, ZR_TOKEN_PATH);
+        return;
+    }
+    storage_simply_mkdir(app->storage, ZR_DATA_DIR);
+    File* file = storage_file_alloc(app->storage);
+    if(storage_file_open(file, ZR_TOKEN_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
+        char hex[ZR_TOKEN_LEN * 2 + 1];
+        zr_hex_encode(token, ZR_TOKEN_LEN, hex);
+        storage_file_write(file, hex, ZR_TOKEN_LEN * 2);
+    } else {
+        FURI_LOG_E(TAG, "Can't save pairing");
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+}
+
+static bool zr_token_load(ZrApp* app, uint8_t* token) {
+    bool ok = false;
+    File* file = storage_file_alloc(app->storage);
+    if(storage_file_open(file, ZR_TOKEN_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        char hex[ZR_TOKEN_LEN * 2 + 1] = {0};
+        if(storage_file_read(file, hex, ZR_TOKEN_LEN * 2) == ZR_TOKEN_LEN * 2) {
+            ok = zr_hex_decode(hex, token, ZR_TOKEN_LEN);
+        }
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+    return ok;
+}
+
+/* ---------- protocol callbacks (main thread, mutex held) ---------- */
+
+static void zr_proto_send(void* ctx, const char* line) {
+    ZrApp* app = ctx;
+    if(!app->profile || app->bt_status != BtStatusConnected) return;
+
+    size_t len = strlen(line);
+    size_t sent = 0;
+    // The line and its newline, in notification-sized pieces
+    while(sent <= len) {
+        uint8_t chunk[ZR_PROFILE_CHUNK];
+        size_t n = 0;
+        while(n < sizeof(chunk) && sent <= len) {
+            chunk[n++] = sent < len ? (uint8_t)line[sent] : '\n';
+            sent++;
+        }
+        if(!ble_profile_zr_send(app->profile, chunk, n)) {
+            FURI_LOG_W(TAG, "Notify failed");
+            return;
+        }
+    }
+}
+
+static void zr_proto_random(void* ctx, uint8_t* buf, size_t len) {
+    UNUSED(ctx);
+    furi_hal_random_fill_buf(buf, len);
+}
+
+static void zr_proto_token_changed(void* ctx, bool paired, const uint8_t* token) {
+    ZrApp* app = ctx;
+    zr_token_save(app, paired, token);
+    if(paired) notification_message(app->notifications, &sequence_success);
+}
+
+/* ---------- BLE callbacks (BLE thread: hand over and return) ---------- */
+
+static void zr_rx_callback(const uint8_t* data, size_t len, void* context) {
+    ZrApp* app = context;
+    size_t sent = furi_stream_buffer_send(app->rx, data, len, 0);
+    if(sent < len) FURI_LOG_W(TAG, "RX buffer full, dropped %u bytes", len - sent);
+    ZrEvent event = {.type = ZrEventTypeRx};
+    furi_message_queue_put(app->queue, &event, 0);
+}
+
+static void zr_bt_status_callback(BtStatus status, void* context) {
+    ZrApp* app = context;
+    ZrEvent event = {.type = ZrEventTypeBtStatus, .bt_status = status};
+    furi_message_queue_put(app->queue, &event, 0);
+}
+
+/* ---------- drawing ---------- */
+
+static void zr_draw_fit(Canvas* canvas, int x, int y, const char* text, int max_width) {
+    char buf[ZR_NAME_MAX + 4];
+    strlcpy(buf, text, sizeof(buf));
+    size_t len = strlen(buf);
+    if(canvas_string_width(canvas, buf) <= max_width) {
+        canvas_draw_str(canvas, x, y, buf);
+        return;
+    }
+    while(len > 0) {
+        len--;
+        buf[len] = '\0';
+        char shown[sizeof(buf) + 2];
+        snprintf(shown, sizeof(shown), "%s..", buf);
+        if(canvas_string_width(canvas, shown) <= max_width) {
+            canvas_draw_str(canvas, x, y, shown);
+            return;
+        }
+    }
+}
+
+static void zr_draw_header(Canvas* canvas, const char* status) {
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 2, 9, "HA Remote");
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, 126, 1, AlignRight, AlignTop, status);
+    canvas_draw_line(canvas, 0, 11, 127, 11);
+}
+
+static void zr_draw_list(Canvas* canvas, ZrApp* app) {
+    ZrProto* proto = &app->proto;
+    canvas_set_font(canvas, FontSecondary);
+    for(uint8_t row = 0; row < ZR_ROWS; row++) {
+        uint8_t idx = app->top + row;
+        if(idx >= proto->count) break;
+        const ZrEntity* e = &proto->entities[idx];
+        int y = ZR_LIST_TOP + row * ZR_ROW_HEIGHT;
+
+        if(idx == app->selected) {
+            canvas_set_color(canvas, ColorBlack);
+            canvas_draw_box(canvas, 0, y, 123, ZR_ROW_HEIGHT);
+            canvas_set_color(canvas, ColorWhite);
+        }
+        const char* state = e->pending ? "..." : e->state;
+        int state_width = canvas_string_width(canvas, state);
+        canvas_draw_str_aligned(canvas, 121, y + 1, AlignRight, AlignTop, state);
+        zr_draw_fit(canvas, 2, y + 8, e->name[0] ? e->name : "?", 117 - state_width);
+        canvas_set_color(canvas, ColorBlack);
+    }
+    if(proto->count > ZR_ROWS) {
+        elements_scrollbar_pos(canvas, 127, ZR_LIST_TOP, 64 - ZR_LIST_TOP, app->selected, proto->count);
+    }
+}
+
+static void zr_draw_callback(Canvas* canvas, void* context) {
+    ZrApp* app = context;
+    furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
+    ZrProto* proto = &app->proto;
+    bool connected = app->bt_status == BtStatusConnected;
+    canvas_clear(canvas);
+
+    if(!proto->paired) {
+        zr_draw_header(canvas, connected ? "linked" : "not paired");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str(canvas, 2, 22, "Add Zero Remote in Home");
+        canvas_draw_str(canvas, 2, 32, "Assistant, enter this PIN:");
+        canvas_set_font(canvas, FontBigNumbers);
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignTop, proto->pin);
+    } else if(!connected || proto->session != ZrSessionReady) {
+        zr_draw_header(canvas, connected ? "linking" : "waiting");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str(canvas, 2, 24, connected ? "Connecting to" : "Waiting for");
+        canvas_draw_str(canvas, 2, 34, "Home Assistant...");
+        canvas_draw_str(canvas, 2, 50, "Keep a Bluetooth proxy nearby");
+        canvas_draw_str(canvas, 2, 60, "Hold OK to unpair");
+    } else if(!proto->list_complete) {
+        zr_draw_header(canvas, "online");
+        canvas_set_font(canvas, FontSecondary);
+        char line[32];
+        snprintf(line, sizeof(line), "Loading %u of %u...", proto->received, proto->count);
+        canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignCenter, line);
+    } else if(proto->count == 0) {
+        zr_draw_header(canvas, "online");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str(canvas, 2, 26, "No entities yet. Pick them");
+        canvas_draw_str(canvas, 2, 36, "in Home Assistant: Zero");
+        canvas_draw_str(canvas, 2, 46, "Remote > Configure.");
+    } else {
+        zr_draw_header(canvas, "online");
+        zr_draw_list(canvas, app);
+    }
+    furi_mutex_release(app->mutex);
+}
+
+static void zr_input_callback(InputEvent* input, void* context) {
+    ZrApp* app = context;
+    ZrEvent event = {.type = ZrEventTypeInput, .input = *input};
+    furi_message_queue_put(app->queue, &event, FuriWaitForever);
+}
+
+/* ---------- input ---------- */
+
+static void zr_move(ZrApp* app, int delta) {
+    uint8_t count = app->proto.count;
+    if(count == 0) return;
+    int sel = (int)app->selected + delta;
+    if(sel < 0) sel = count - 1;
+    if(sel >= count) sel = 0;
+    app->selected = (uint8_t)sel;
+    if(app->selected < app->top) app->top = app->selected;
+    if(app->selected >= app->top + ZR_ROWS) app->top = app->selected - ZR_ROWS + 1;
+}
+
+/* Returns false to exit */
+static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
+    if(input->key == InputKeyBack && input->type == InputTypeShort) return false;
+
+    ZrProto* proto = &app->proto;
+    bool in_list = proto->session == ZrSessionReady && proto->list_complete && proto->count > 0;
+    bool press = input->type == InputTypeShort || input->type == InputTypeRepeat;
+
+    if(!in_list) {
+        if(input->key == InputKeyOk && input->type == InputTypeLong && proto->paired) {
+            zr_proto_unpair(proto);
+            notification_message(app->notifications, &sequence_single_vibro);
+            bt_disconnect(app->bt); // Home Assistant has to pair again anyway
+            furi_hal_bt_start_advertising();
+        }
+        return true;
+    }
+
+    if(app->selected >= proto->count) app->selected = 0;
+    const char* action = NULL;
+    if(input->key == InputKeyUp && press) {
+        zr_move(app, -1);
+    } else if(input->key == InputKeyDown && press) {
+        zr_move(app, 1);
+    } else if(input->key == InputKeyOk && input->type == InputTypeShort) {
+        action = "ok";
+    } else if(input->key == InputKeyLeft && press) {
+        action = "left";
+    } else if(input->key == InputKeyRight && press) {
+        action = "right";
+    }
+    if(action && zr_proto_command(proto, app->selected, action)) {
+        notification_message(app->notifications, &sequence_blink_blue_10);
+    }
+    return true;
+}
+
+/* ---------- BLE start / stop ---------- */
+
+static void zr_bt_start(ZrApp* app) {
+    app->bt = furi_record_open(RECORD_BT);
+    bt_disconnect(app->bt);
+    furi_delay_ms(200); // let the radio core finish writing its storage
+    bt_keys_storage_set_storage_path(app->bt, ZR_KEYS_PATH);
+
+    app->profile_params.callback = zr_rx_callback;
+    app->profile_params.context = app;
+    app->profile = bt_profile_start(app->bt, ble_profile_zr, &app->profile_params);
+    if(!app->profile) {
+        FURI_LOG_E(TAG, "Failed to start profile");
+        return;
+    }
+    bt_set_status_changed_callback(app->bt, zr_bt_status_callback, app);
+    furi_hal_bt_start_advertising();
+}
+
+static void zr_bt_stop(ZrApp* app) {
+    bt_set_status_changed_callback(app->bt, NULL, NULL);
+    bt_disconnect(app->bt);
+    furi_delay_ms(200);
+    bt_keys_storage_set_default_path(app->bt);
+    furi_check(bt_profile_restore_default(app->bt));
+    furi_record_close(RECORD_BT);
+    app->profile = NULL;
+}
+
+/* ---------- app ---------- */
+
+int32_t ha_remote_app(void* p) {
+    UNUSED(p);
+    ZrApp* app = malloc(sizeof(ZrApp));
+    memset(app, 0, sizeof(ZrApp));
+
+    app->queue = furi_message_queue_alloc(16, sizeof(ZrEvent));
+    app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    app->rx = furi_stream_buffer_alloc(ZR_RX_BUFFER, 1);
+    app->notifications = furi_record_open(RECORD_NOTIFICATION);
+    app->storage = furi_record_open(RECORD_STORAGE);
+    app->bt_status = BtStatusOff;
+
+    ZrProtoCallbacks callbacks = {
+        .send = zr_proto_send,
+        .random = zr_proto_random,
+        .token_changed = zr_proto_token_changed,
+        .ctx = app,
+    };
+    zr_proto_init(&app->proto, &callbacks);
+    uint8_t token[ZR_TOKEN_LEN];
+    if(zr_token_load(app, token)) zr_proto_set_token(&app->proto, token);
+
+    app->view_port = view_port_alloc();
+    view_port_draw_callback_set(app->view_port, zr_draw_callback, app);
+    view_port_input_callback_set(app->view_port, zr_input_callback, app);
+    app->gui = furi_record_open(RECORD_GUI);
+    gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
+
+    zr_bt_start(app);
+
+    bool running = app->profile != NULL;
+    ZrEvent event;
+    while(running) {
+        if(furi_message_queue_get(app->queue, &event, FuriWaitForever) != FuriStatusOk) continue;
+
+        furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
+        switch(event.type) {
+        case ZrEventTypeInput:
+            running = zr_handle_input(app, &event.input);
+            break;
+        case ZrEventTypeRx: {
+            uint8_t buf[64];
+            size_t n;
+            while((n = furi_stream_buffer_receive(app->rx, buf, sizeof(buf), 0)) > 0) {
+                zr_proto_feed(&app->proto, buf, n);
+            }
+            if(app->selected >= app->proto.count) {
+                app->selected = 0;
+                app->top = 0;
+            }
+            break;
+        }
+        case ZrEventTypeBtStatus:
+            app->bt_status = event.bt_status;
+            if(event.bt_status != BtStatusConnected) {
+                zr_proto_disconnected(&app->proto);
+                furi_stream_buffer_reset(app->rx);
+            }
+            break;
+        }
+        furi_mutex_release(app->mutex);
+        view_port_update(app->view_port);
+    }
+
+    zr_bt_stop(app);
+
+    gui_remove_view_port(app->gui, app->view_port);
+    view_port_free(app->view_port);
+    furi_record_close(RECORD_GUI);
+    furi_record_close(RECORD_STORAGE);
+    furi_record_close(RECORD_NOTIFICATION);
+    furi_stream_buffer_free(app->rx);
+    furi_mutex_free(app->mutex);
+    furi_message_queue_free(app->queue);
+    free(app);
+    return 0;
+}

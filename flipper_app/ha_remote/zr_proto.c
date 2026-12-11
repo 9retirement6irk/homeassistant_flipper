@@ -1,0 +1,300 @@
+#include "zr_proto.h"
+#include "zr_sha256.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ZR_FIELDS_MAX (6)
+
+void zr_hex_encode(const uint8_t* data, size_t len, char* out) {
+    static const char digits[] = "0123456789abcdef";
+    for(size_t i = 0; i < len; i++) {
+        out[2 * i] = digits[data[i] >> 4];
+        out[2 * i + 1] = digits[data[i] & 0x0f];
+    }
+    out[2 * len] = '\0';
+}
+
+static int zr_hex_value(char c) {
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool zr_hex_decode(const char* hex, uint8_t* out, size_t len) {
+    if(strlen(hex) != len * 2) return false;
+    for(size_t i = 0; i < len; i++) {
+        int hi = zr_hex_value(hex[2 * i]);
+        int lo = zr_hex_value(hex[2 * i + 1]);
+        if(hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+/* HMAC-SHA256(token, role + nonce), first 16 bytes as hex. Role is 'F' when the
+ * Flipper proves itself and 'H' when Home Assistant does, so one answer can't
+ * be replayed as the other. */
+void zr_proto_mac(const uint8_t* token, char role, const char* nonce, char* out_hex) {
+    char msg[2 + ZR_NONCE_LEN * 2 + 1];
+    size_t nonce_len = strlen(nonce);
+    if(nonce_len > ZR_NONCE_LEN * 2) nonce_len = ZR_NONCE_LEN * 2;
+    msg[0] = role;
+    memcpy(msg + 1, nonce, nonce_len);
+    uint8_t mac[ZR_SHA256_LEN];
+    zr_hmac_sha256(token, ZR_TOKEN_LEN, (const uint8_t*)msg, 1 + nonce_len, mac);
+    zr_hex_encode(mac, ZR_MAC_LEN, out_hex);
+}
+
+static bool zr_equal_const_time(const char* a, const char* b) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    for(size_t i = 0; i < la && i < lb; i++) {
+        diff |= (unsigned)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static void zr_copy(char* dst, size_t dst_size, const char* src) {
+    size_t n = strlen(src);
+    if(n >= dst_size) n = dst_size - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static bool zr_parse_uint(const char* s, uint32_t max, uint32_t* out) {
+    if(!*s) return false;
+    uint32_t v = 0;
+    for(; *s; s++) {
+        if(*s < '0' || *s > '9') return false;
+        v = v * 10 + (uint32_t)(*s - '0');
+        if(v > max) return false;
+    }
+    *out = v;
+    return true;
+}
+
+static void zr_send(ZrProto* proto, const char* line) {
+    if(proto->cb.send) proto->cb.send(proto->cb.ctx, line);
+}
+
+static void zr_new_pin(ZrProto* proto) {
+    uint8_t rnd[4];
+    proto->cb.random(proto->cb.ctx, rnd, sizeof(rnd));
+    uint32_t v = ((uint32_t)rnd[0] << 24 | (uint32_t)rnd[1] << 16 | (uint32_t)rnd[2] << 8 |
+                  rnd[3]) %
+                 1000000u;
+    snprintf(proto->pin, sizeof(proto->pin), "%06lu", (unsigned long)v);
+    proto->pin_failures = 0;
+}
+
+static void zr_clear_list(ZrProto* proto) {
+    proto->count = 0;
+    proto->received = 0;
+    proto->list_complete = false;
+    memset(proto->entities, 0, sizeof(proto->entities));
+}
+
+void zr_proto_init(ZrProto* proto, const ZrProtoCallbacks* callbacks) {
+    memset(proto, 0, sizeof(ZrProto));
+    proto->cb = *callbacks;
+    zr_new_pin(proto);
+}
+
+void zr_proto_set_token(ZrProto* proto, const uint8_t* token) {
+    if(token) {
+        memcpy(proto->token, token, ZR_TOKEN_LEN);
+        proto->paired = true;
+    } else {
+        memset(proto->token, 0, ZR_TOKEN_LEN);
+        proto->paired = false;
+        zr_new_pin(proto);
+    }
+}
+
+void zr_proto_unpair(ZrProto* proto) {
+    zr_proto_set_token(proto, NULL);
+    proto->session = ZrSessionIdle;
+    zr_clear_list(proto);
+    if(proto->cb.token_changed) proto->cb.token_changed(proto->cb.ctx, false, NULL);
+}
+
+void zr_proto_disconnected(ZrProto* proto) {
+    proto->session = ZrSessionIdle;
+    proto->line_len = 0;
+    proto->line_overflow = false;
+    zr_clear_list(proto);
+}
+
+static void zr_handle_hello(ZrProto* proto, char** f, size_t n) {
+    // HELLO|<version>|<ha nonce>
+    zr_clear_list(proto);
+    proto->session = ZrSessionIdle;
+    if(n < 3 || strcmp(f[1], ZR_PROTO_VERSION) != 0 || strlen(f[2]) != ZR_NONCE_LEN * 2) {
+        zr_send(proto, "ERR|version");
+        return;
+    }
+    uint8_t rnd[ZR_NONCE_LEN];
+    proto->cb.random(proto->cb.ctx, rnd, sizeof(rnd));
+    zr_hex_encode(rnd, sizeof(rnd), proto->flipper_nonce);
+
+    char out[ZR_LINE_MAX];
+    if(proto->paired) {
+        char mac[ZR_MAC_LEN * 2 + 1];
+        zr_proto_mac(proto->token, 'F', f[2], mac);
+        snprintf(
+            out, sizeof(out), "HELLO|%s|%s|%s", ZR_PROTO_VERSION, proto->flipper_nonce, mac);
+        proto->session = ZrSessionHello;
+    } else {
+        snprintf(out, sizeof(out), "HELLO|%s|%s|UNPAIRED", ZR_PROTO_VERSION, proto->flipper_nonce);
+    }
+    zr_send(proto, out);
+}
+
+static void zr_handle_pair(ZrProto* proto, char** f, size_t n) {
+    // PAIR|<pin>|<token hex>
+    uint8_t token[ZR_TOKEN_LEN];
+    if(proto->paired) {
+        zr_send(proto, "PAIRFAIL|paired");
+        return;
+    }
+    if(n < 3 || !zr_hex_decode(f[2], token, sizeof(token))) {
+        zr_send(proto, "PAIRFAIL|format");
+        return;
+    }
+    if(!zr_equal_const_time(f[1], proto->pin)) {
+        proto->pin_failures++;
+        if(proto->pin_failures >= ZR_PIN_TRIES) {
+            zr_new_pin(proto); // a new PIN after a few wrong guesses
+        }
+        zr_send(proto, "PAIRFAIL|pin");
+        return;
+    }
+    zr_proto_set_token(proto, token);
+    if(proto->cb.token_changed) proto->cb.token_changed(proto->cb.ctx, true, token);
+    zr_send(proto, "PAIRED");
+}
+
+static void zr_handle_auth(ZrProto* proto, char** f, size_t n) {
+    // AUTH|<mac of 'H' + flipper nonce>
+    if(proto->session != ZrSessionHello || n < 2) {
+        zr_send(proto, "AUTHFAIL");
+        return;
+    }
+    char expected[ZR_MAC_LEN * 2 + 1];
+    zr_proto_mac(proto->token, 'H', proto->flipper_nonce, expected);
+    if(!zr_equal_const_time(f[1], expected)) {
+        proto->session = ZrSessionIdle;
+        zr_send(proto, "AUTHFAIL");
+        return;
+    }
+    proto->session = ZrSessionReady;
+    zr_send(proto, "OK");
+}
+
+static void zr_handle_list(ZrProto* proto, char** f, size_t n) {
+    // LIST|<generation>|<count>
+    uint32_t gen, count;
+    if(n < 3 || !zr_parse_uint(f[1], 0xffffffu, &gen) || !zr_parse_uint(f[2], 255, &count)) {
+        return;
+    }
+    zr_clear_list(proto);
+    proto->generation = gen;
+    proto->count = count > ZR_MAX_ENTITIES ? ZR_MAX_ENTITIES : (uint8_t)count;
+    if(proto->count == 0) proto->list_complete = true;
+}
+
+static void zr_handle_entity(ZrProto* proto, char** f, size_t n) {
+    // E|<index>|<kind>|<state>|<name>
+    uint32_t idx;
+    if(n < 5 || !zr_parse_uint(f[1], 255, &idx) || idx >= proto->count) return;
+    ZrEntity* e = &proto->entities[idx];
+    zr_copy(e->kind, sizeof(e->kind), f[2]);
+    zr_copy(e->state, sizeof(e->state), f[3]);
+    zr_copy(e->name, sizeof(e->name), f[4]);
+    e->pending = false;
+    if(proto->received < proto->count) proto->received++;
+}
+
+static void zr_handle_end(ZrProto* proto, char** f, size_t n) {
+    uint32_t gen;
+    if(n < 2 || !zr_parse_uint(f[1], 0xffffffu, &gen) || gen != proto->generation) return;
+    proto->list_complete = true;
+}
+
+static void zr_handle_state(ZrProto* proto, char** f, size_t n) {
+    // S|<index>|<state>
+    uint32_t idx;
+    if(n < 3 || !zr_parse_uint(f[1], 255, &idx) || idx >= proto->count) return;
+    ZrEntity* e = &proto->entities[idx];
+    zr_copy(e->state, sizeof(e->state), f[2]);
+    e->pending = false;
+}
+
+static void zr_handle_line(ZrProto* proto, char* line) {
+    char* f[ZR_FIELDS_MAX];
+    size_t n = 0;
+    // Split on '|'; the last field keeps any further '|' (names can't hold one anyway)
+    f[n++] = line;
+    for(char* p = line; *p && n < ZR_FIELDS_MAX; p++) {
+        if(*p == '|') {
+            *p = '\0';
+            f[n++] = p + 1;
+        }
+    }
+
+    const char* cmd = f[0];
+    if(strcmp(cmd, "HELLO") == 0) {
+        zr_handle_hello(proto, f, n);
+    } else if(strcmp(cmd, "PAIR") == 0) {
+        zr_handle_pair(proto, f, n);
+    } else if(strcmp(cmd, "AUTH") == 0) {
+        zr_handle_auth(proto, f, n);
+    } else if(proto->session != ZrSessionReady) {
+        // Everything below needs an authenticated session
+        return;
+    } else if(strcmp(cmd, "LIST") == 0) {
+        zr_handle_list(proto, f, n);
+    } else if(strcmp(cmd, "E") == 0) {
+        zr_handle_entity(proto, f, n);
+    } else if(strcmp(cmd, "END") == 0) {
+        zr_handle_end(proto, f, n);
+    } else if(strcmp(cmd, "S") == 0) {
+        zr_handle_state(proto, f, n);
+    } else if(strcmp(cmd, "PING") == 0) {
+        zr_send(proto, "PONG");
+    }
+}
+
+void zr_proto_feed(ZrProto* proto, const uint8_t* data, size_t len) {
+    for(size_t i = 0; i < len; i++) {
+        char c = (char)data[i];
+        if(c == '\r') continue;
+        if(c == '\n') {
+            if(!proto->line_overflow && proto->line_len > 0) {
+                proto->line[proto->line_len] = '\0';
+                zr_handle_line(proto, proto->line);
+            }
+            proto->line_len = 0;
+            proto->line_overflow = false;
+        } else if(proto->line_len < ZR_LINE_MAX - 1) {
+            proto->line[proto->line_len++] = c;
+        } else {
+            proto->line_overflow = true; // drop the whole line
+        }
+    }
+}
+
+bool zr_proto_command(ZrProto* proto, uint8_t index, const char* action) {
+    if(proto->session != ZrSessionReady || !proto->list_complete || index >= proto->count) {
+        return false;
+    }
+    char out[48];
+    snprintf(out, sizeof(out), "CMD|%lu|%u|%s", (unsigned long)proto->generation, index, action);
+    zr_send(proto, out);
+    proto->entities[index].pending = true;
+    return true;
+}
