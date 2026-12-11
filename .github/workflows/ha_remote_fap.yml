@@ -5,6 +5,13 @@ on:
   pull_request:
     paths: ["flipper_app/ha_remote/**", ".github/workflows/ha_remote_fap.yml"]
   workflow_dispatch:
+  # Publishing a release attaches a .fap per firmware to it, named so the
+  # integration's update entity (and the Flipper's own prompt) can find it
+  release:
+    types: [published]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -40,3 +47,19 @@ jobs:
         with:
           name: ha_remote-${{ matrix.firmware }}-${{ steps.build-app.outputs.suffix }}
           path: ${{ steps.build-app.outputs.fap-artifacts }}
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUFFIX: ${{ steps.build-app.outputs.suffix }}
+          FAPS: ${{ steps.build-app.outputs.fap-artifacts }}
+          FIRMWARE: ${{ matrix.firmware }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(sed -n 's/.*fap_version="\([^"]*\)".*/\1/p' flipper_app/ha_remote/application.fam)
+          api=$(echo "$SUFFIX" | sed -n 's/.*api-\([0-9]*\.[0-9]*\).*/\1/p')
+          fap=$(find $FAPS -name ha_remote.fap 2>/dev/null | head -n1)
+          test -n "$version" && test -n "$api" && test -f "$fap"
+          name="ha_remote-${version}-${FIRMWARE}-api${api}.fap"
+          cp "$fap" "$name"
+          gh release upload "$TAG" "$name" --clobber

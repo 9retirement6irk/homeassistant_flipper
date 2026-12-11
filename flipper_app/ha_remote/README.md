@@ -5,8 +5,10 @@ This app turns the Flipper Zero into a remote for Home Assistant. It advertises 
 | Button | In the list |
 |---|---|
 | Up / Down | move |
-| OK | toggle, run, press, play/pause, lock/unlock |
+| OK | toggle, run, press, lock/unlock; on a media player, open its library; on a select, pick an option |
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
+| Hold OK on a light | brightness, color and white menu |
+| Any key on a notification | dismiss it |
 | Back | exit |
 | Hold OK (waiting screen) | unpair |
 
@@ -23,6 +25,10 @@ ufbt launch                      # build, install and start it over USB
 ```
 
 The `HA Remote: build the Flipper app` GitHub Action also builds it for official and Unleashed firmware, release and dev. You can download the `.fap` from the run's artifacts and copy it to `apps/Bluetooth` on the SD card with qFlipper.
+
+## Updates
+
+After the first install, updates come over Bluetooth from Home Assistant: the app offers them on screen, or the Zero Remote integration's update entity sends one. Publish a GitHub release and the workflow attaches the builds Home Assistant looks for (`ha_remote-<version>-<firmware>-api<major>.<minor>.fap`).
 
 ## Notes
 

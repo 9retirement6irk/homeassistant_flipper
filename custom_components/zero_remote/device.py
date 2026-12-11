@@ -39,7 +39,8 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 
-from .actions import command_for, display_state
+from .actions import Call, command_for, display_state
+from .browse import BrowseFailed, MediaBrowser, call_for
 from .const import (
     CONF_ENTITIES,
     CONF_TOKEN,
@@ -55,6 +56,7 @@ from .protocol import (
     Session,
     ZeroRemoteError,
 )
+from .updater import AppUpdates, Build, best_build, version_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -132,7 +134,18 @@ class ZeroRemoteDevice:
         self._unsub_states: CALLBACK_TYPE | None = None
         self._unsub_bluetooth: CALLBACK_TYPE | None = None
         self._unsub_poll: CALLBACK_TYPE | None = None
+        self._browser = MediaBrowser(hass)
         self.connected = False
+        self.battery: int | None = None
+        self.charging: bool | None = None
+
+        # HA Remote updates
+        self.updates = AppUpdates(hass)
+        self.app_version: str | None = None
+        self.firmware: tuple[str, int, int] | None = None  # origin, API major, minor
+        self.latest: Build | None = None
+        self.update_progress: int | None = None
+        self._update_lock = asyncio.Lock()
 
     # ----- lifecycle -----
 
@@ -237,6 +250,12 @@ class ZeroRemoteDevice:
             return
 
         session.on_command = self._on_command
+        session.on_browse = self._on_browse
+        session.on_browse_play = self._on_browse_play
+        session.on_battery = self._on_battery
+        session.on_version = self._on_version
+        session.on_update_request = self._on_update_request
+        self._browser = MediaBrowser(self.hass)
         self._session = session
         try:
             await self._async_send_list()
@@ -323,7 +342,164 @@ class ZeroRemoteDevice:
 
         self.entry.async_create_background_task(self.hass, send(), "zero_remote state")
 
+    # ----- updating the HA Remote app -----
+
+    @property
+    def update_available(self) -> bool:
+        return bool(
+            self.latest
+            and self.app_version
+            and version_key(self.latest.version) > version_key(self.app_version)
+        )
+
+    @callback
+    def _on_version(self, app_version: str, origin: str, major: int, minor: int) -> None:
+        self.app_version = app_version
+        self.firmware = (origin, major, minor)
+        self._signal()
+        self.entry.async_create_background_task(
+            self.hass, self.async_check_update(offer=True), "zero_remote update check"
+        )
+
+    async def async_check_update(self, offer: bool = False, force: bool = False) -> None:
+        await self.updates.async_refresh(force=force)
+        if self.firmware:
+            self.latest = best_build(self.updates.builds, *self.firmware)
+        self._signal()
+        session = self._session
+        if offer and self.update_available and session and session.ready:
+            try:
+                await session.send_update_offer(self.latest.version, self.latest.size)
+            except (BleakError, TimeoutError, ZeroRemoteError) as err:
+                _LOGGER.debug("Offering the update failed: %s", err)
+
+    @callback
+    def _on_update_request(self, version: str) -> None:
+        async def install() -> None:
+            try:
+                await self.async_install_update()
+            except HomeAssistantError as err:
+                _LOGGER.warning("Updating HA Remote failed: %s", err)
+
+        self.entry.async_create_background_task(self.hass, install(), "zero_remote update")
+
+    async def async_install_update(self) -> None:
+        """Download the newest fitting build and send it; the Flipper installs it."""
+        if self._update_lock.locked():
+            raise HomeAssistantError("An update is already being sent")
+        async with self._update_lock:
+            session = self._session
+            if session is None or not session.ready:
+                raise HomeAssistantError(
+                    "The Flipper isn't connected. Open HA Remote on it to update."
+                )
+            await self.async_check_update()
+            build = self.latest
+            if build is None:
+                raise HomeAssistantError("There's no HA Remote build for this Flipper's firmware")
+            self.update_progress = 0
+            self._signal()
+            try:
+                data = await self.updates.async_download(build)
+                await session.send_update(build.version, data, True, self._on_progress)
+            except (BleakError, TimeoutError, ZeroRemoteError, OSError, ValueError) as err:
+                raise HomeAssistantError(f"Couldn't update HA Remote: {err}") from err
+            finally:
+                self.update_progress = None
+                self._signal()
+            _LOGGER.info("Sent HA Remote %s; the Flipper restarts the app to install it", build.version)
+
+    @callback
+    def _on_progress(self, percent: int) -> None:
+        self.update_progress = percent
+        self._signal()
+
+    @callback
+    def _signal(self) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id))
+
+    # ----- battery and notifications -----
+
+    @callback
+    def _on_battery(self, percent: int, charging: bool) -> None:
+        self.battery = percent
+        self.charging = charging
+        async_dispatcher_send(self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id))
+
+    async def async_notify(self, title: str, text: str, find: bool = False) -> None:
+        session = self._session
+        if session is None or not session.ready:
+            raise HomeAssistantError(
+                "The Flipper isn't connected. Notifications reach it only while the "
+                "HA Remote app is open."
+            )
+        try:
+            await session.send_notification(title, text, find)
+        except (BleakError, TimeoutError, ZeroRemoteError) as err:
+            raise HomeAssistantError(f"Couldn't send to the Flipper: {err}") from err
+
     # ----- commands from the Flipper -----
+
+    def _entity_for(self, generation: int, idx: int) -> str | None:
+        if generation != self._generation or not 0 <= idx < len(self.entity_ids):
+            _LOGGER.debug("Ignoring a request for an old list")
+            return None
+        return self.entity_ids[idx]
+
+    def _run(self, call: Call, idx: int | None) -> None:
+        async def run() -> None:
+            try:
+                await self.hass.services.async_call(
+                    call.domain, call.service, call.data, blocking=True
+                )
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.warning("Zero Remote: %s.%s failed: %s", call.domain, call.service, err)
+            finally:
+                if idx is not None:
+                    # Scenes and buttons don't change state, so always answer
+                    self._send_state_soon(idx)
+
+        self.entry.async_create_background_task(self.hass, run(), "zero_remote command")
+
+    @callback
+    def _on_browse(self, generation: int, idx: int, node: int, offset: int) -> None:
+        entity_id = self._entity_for(generation, idx)
+        session = self._session
+        if entity_id is None or session is None:
+            return
+        browser = self._browser
+
+        async def send() -> None:
+            try:
+                try:
+                    title, total, items = await browser.async_page(entity_id, node, offset)
+                except BrowseFailed as err:
+                    await session.send_browse_error(node, offset, str(err))
+                    return
+                await session.send_browse_page(
+                    node,
+                    offset,
+                    total,
+                    title,
+                    [(item.child, item.flags, item.name) for item in items],
+                )
+            except (BleakError, TimeoutError, ZeroRemoteError) as err:
+                _LOGGER.debug("Sending a page to %s failed: %s", self.address, err)
+
+        self.entry.async_create_background_task(self.hass, send(), "zero_remote browse")
+
+    @callback
+    def _on_browse_play(self, generation: int, idx: int, node: int, position: int) -> None:
+        entity_id = self._entity_for(generation, idx)
+        if entity_id is None:
+            return
+        item = self._browser.item(entity_id, node, position)
+        call = call_for(entity_id, item) if item else None
+        if call is None:
+            _LOGGER.debug("Nothing to play at %s/%s", node, position)
+            return
+        _LOGGER.debug("%s: playing %s", entity_id, item.name)
+        self._run(call, idx)
 
     @callback
     def _on_command(self, generation: int, idx: int, action: str) -> None:
@@ -336,16 +512,4 @@ class ZeroRemoteDevice:
             self._send_state_soon(idx)  # clears the "..." on the Flipper
             return
         _LOGGER.debug("%s: %s -> %s.%s", entity_id, action, call.domain, call.service)
-
-        async def run() -> None:
-            try:
-                await self.hass.services.async_call(
-                    call.domain, call.service, call.data, blocking=True
-                )
-            except (HomeAssistantError, ValueError) as err:
-                _LOGGER.warning("Zero Remote: %s.%s failed: %s", call.domain, call.service, err)
-            finally:
-                # Scenes and buttons don't change state, so always answer
-                self._send_state_soon(idx)
-
-        self.entry.async_create_background_task(self.hass, run(), "zero_remote command")
+        self._run(call, idx)

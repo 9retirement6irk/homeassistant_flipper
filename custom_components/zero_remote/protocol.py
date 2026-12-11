@@ -4,6 +4,7 @@ so it can be tested against the Flipper's own C code. See PROTOCOL.md."""
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Awaitable, Callable
 import hashlib
 import hmac
@@ -21,9 +22,12 @@ NAME_MAX = 31  # ZR_NAME_MAX - 1
 STATE_MAX = 15
 KIND_MAX = 15
 LINE_MAX = 159  # ZR_LINE_MAX - 1
+NOTE_MAX = 119  # ZR_NOTE_TEXT_MAX - 1; with the title it still fits LINE_MAX
 DEFAULT_CHUNK = 20
 MAX_CHUNK = 64  # ZR_RX_LEN_MAX in zr_profile.c
 TIMEOUT = 10.0
+UPDATE_CHUNK = 96  # ZR_UPDATE_CHUNK_MAX
+UPDATE_WINDOW = 1024  # ZR_UPDATE_ACK_EVERY
 
 
 class ZeroRemoteError(Exception):
@@ -40,6 +44,10 @@ class AlreadyPairedError(ZeroRemoteError):
 
 class InvalidPinError(ZeroRemoteError):
     """The PIN didn't match the one on the Flipper's screen."""
+
+
+class UpdateError(ZeroRemoteError):
+    """The Flipper didn't take the update."""
 
 
 class AuthError(ZeroRemoteError):
@@ -92,6 +100,8 @@ class LineBuffer:
 
 
 CommandCallback = Callable[[int, int, str], None]
+# (generation, entity index, node, offset or position)
+BrowseCallback = Callable[[int, int, int, int], None]
 
 
 class Session:
@@ -114,6 +124,12 @@ class Session:
         self._send_lock = asyncio.Lock()
         self.ready = False
         self.on_command: CommandCallback | None = None
+        self.on_browse: BrowseCallback | None = None
+        self.on_browse_play: BrowseCallback | None = None
+        self.on_battery: Callable[[int, bool], None] | None = None
+        # (app version, firmware origin, API major, API minor)
+        self.on_version: Callable[[str, str, int, int], None] | None = None
+        self.on_update_request: Callable[[str], None] | None = None
 
     # ----- transport -----
 
@@ -121,6 +137,15 @@ class Session:
         for line in self._buffer.feed(data):
             if line.startswith("CMD|"):
                 self._handle_command(line)
+            elif line.startswith(("BR|", "BP|")):
+                self._handle_browse(line)
+            elif line.startswith("BAT|"):
+                self._handle_battery(line)
+            elif line.startswith("VER|"):
+                self._handle_version(line)
+            elif line.startswith("UPGET|"):
+                if self.ready and self.on_update_request:
+                    self.on_update_request(line.split("|", 1)[1])
             elif line == "PONG":
                 continue
             else:
@@ -202,8 +227,101 @@ class Session:
     async def send_state(self, idx: int, state: str) -> None:
         await self.send(f"S|{idx}|{clean(state, STATE_MAX)}")
 
+    async def send_browse_page(
+        self,
+        node: int,
+        offset: int,
+        total: int,
+        title: str,
+        items: list[tuple[int, str, str]],
+    ) -> None:
+        """items: (child node or 0, flags of p/e/c, name) for this page."""
+        await self.send(f"BL|{node}|{offset}|{total}|{len(items)}|{clean(title, NAME_MAX)}")
+        for idx, (child, flags, name) in enumerate(items):
+            await self.send(f"BI|{idx}|{child}|{flags}|{clean(name, NAME_MAX)}")
+        await self.send(f"BE|{node}|{offset}")
+
+    async def send_browse_error(self, node: int, offset: int, message: str) -> None:
+        await self.send(f"BX|{node}|{offset}|{clean(message, NAME_MAX)}")
+
+    async def send_notification(self, title: str, text: str, find: bool = False) -> None:
+        """Shown on the Flipper until a key is pressed; find keeps it alerting."""
+        await self.send(
+            f"N|{'f' if find else ''}|{clean(title, NAME_MAX)}|{clean(text, NOTE_MAX)}"
+        )
+
+    async def send_update_offer(self, version: str, size: int) -> None:
+        await self.send(f"UPD|{clean(version, 15)}|{size}")
+
+    async def send_update(
+        self,
+        version: str,
+        data: bytes,
+        install: bool,
+        progress: Callable[[int], None] | None = None,
+    ) -> None:
+        """Send a new .fap; the Flipper checks it and keeps it (or installs it)."""
+        digest = hashlib.sha256(data).hexdigest()
+        flags = "a" if install else ""
+        await self.send(f"UB|{clean(version, 15)}|{len(data)}|{digest}|{flags}")
+        acked = await self._update_ack()
+        sent = 0
+        while sent < len(data):
+            chunk = data[sent : sent + UPDATE_CHUNK]
+            await self.send(f"UD|{sent}|{base64.b64encode(chunk).decode()}")
+            sent += len(chunk)
+            if sent - acked >= UPDATE_WINDOW or sent == len(data):
+                acked = await self._update_ack()
+                if progress:
+                    progress(acked * 100 // len(data))
+        await self.send("UE")
+        fields = await self._expect("UOK", "UERR")
+        if fields[0] == "UERR":
+            raise UpdateError(fields[1] if len(fields) > 1 else "failed")
+
+    async def _update_ack(self) -> int:
+        fields = await self._expect("UACK", "UERR")
+        if fields[0] == "UERR":
+            raise UpdateError(fields[1] if len(fields) > 1 else "failed")
+        return int(fields[1])
+
     async def ping(self) -> None:
         await self.send("PING")
+
+    def _handle_version(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 5:
+            return
+        try:
+            major, minor = int(fields[3]), int(fields[4])
+        except ValueError:
+            return
+        if self.on_version:
+            self.on_version(fields[1], fields[2], major, minor)
+
+    def _handle_battery(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 3:
+            return
+        try:
+            percent, charging = int(fields[1]), fields[2] == "1"
+        except ValueError:
+            return
+        if self.on_battery and 0 <= percent <= 100:
+            self.on_battery(percent, charging)
+
+    def _handle_browse(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 5:
+            _LOGGER.debug("Ignoring %s", line)
+            return
+        try:
+            generation, idx, node, value = (int(x) for x in fields[1:])
+        except ValueError:
+            return
+        callback = self.on_browse if fields[0] == "BR" else self.on_browse_play
+        if callback:
+            callback(generation, idx, node, value)
 
     def _handle_command(self, line: str) -> None:
         fields = line.split("|")

@@ -10,9 +10,30 @@ Zero Remote turns a Flipper Zero into a remote for Home Assistant over Bluetooth
 | Up / Down | move through the list |
 | OK | toggle, run a scene or script, press a button, play/pause, lock/unlock |
 | Right / Left | brighter/dimmer, open/close, warmer/cooler, louder/quieter, next/previous option |
+| OK on a media player | open its library (see below) |
+| OK on a select or input select | pick from its options (the current one is marked `*`) |
+| Hold OK on a light | brightness steps, colors and white temperatures (whatever the light supports) |
 | Hold OK (waiting screen) | unpair |
 
 The Flipper can also show sensors and binary sensors, read-only.
+
+**Music.** OK on a media player opens its library, read from the player's own media browser. A Music Assistant player lists Playlists, Artists, Albums, Tracks, Radio stations, Podcasts and Audiobooks. Play / pause, Next and Previous sit at the top.
+
+| In the library | Does |
+|---|---|
+| Up / Down | move |
+| OK | play it, or open a folder |
+| Right | open it (marked `>`), e.g. an artist's albums or an album's tracks |
+| Left / Back | up one level; from the top, back to the entity list |
+
+**Notifications, find and battery.** While HA Remote is open:
+
+- The **Notification** entity (`notify.send_message`) pops a message up on the Flipper with a beep, vibration and flash. It stays until you press a key.
+- The **Find Flipper** button keeps it alerting every few seconds for up to a minute.
+- **Battery** and **Charging** show its charge. The battery keeps its last value while the app is closed.
+- Sending a notification while the app is closed fails with a clear error rather than getting lost. For a ping that works with no app open, see the ESPHome section below.
+
+Long lists come 20 at a time, with **More** and **< Previous** rows. Left and Right on a media player in the entity list still change the volume.
 
 ## Install
 
@@ -28,6 +49,16 @@ Without HACS, copy `custom_components/zero_remote` into `config/custom_component
 1. Open the latest successful run of **HA Remote: build the Flipper app** under this repo's **Actions** tab.
 2. Download the `.fap` that matches your firmware (official or Unleashed, release or dev).
 3. Copy it to `apps/Bluetooth` on the SD card. To build it yourself, see [the app's README](flipper_app/ha_remote/README.md).
+
+## Updating the Flipper app
+
+Once HA Remote is installed, updates can arrive over Bluetooth. You don't need qFlipper again unless the app stops starting.
+
+- When Home Assistant knows of a newer build for your firmware, the Flipper says so when HA Remote connects. **OK** downloads and installs it, and **Back** skips it until next time.
+- The **HA Remote app** update entity in Home Assistant shows the installed and latest versions. **Install** sends the update from there, with progress, and the Flipper installs it on its own.
+- Installing restarts the app: the new version starts from a staging folder, copies itself over the old one, and says "Updated". A download you skipped stays on the SD card and is offered again the next time the app opens.
+- New builds come from this repo's GitHub releases. Publishing a release attaches a `.fap` for official and Unleashed firmware (release and dev). Home Assistant picks the one that matches the Flipper's firmware and checks for new ones every 6 hours. If there's no build for your firmware (after a firmware update, say), it says so instead.
+- A transfer takes a minute or two through a proxy. The Flipper checks the file's SHA-256 before using it, and only Home Assistant (after the pairing token check) can send one.
 
 ## Set up
 
