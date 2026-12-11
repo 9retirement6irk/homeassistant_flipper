@@ -376,7 +376,7 @@ def test_full_setup_loads_every_platform(tmp_path):
 
             states = {s.entity_id: s for s in hass.states.async_all()}
             names = {s.attributes.get("friendly_name") for s in states.values()}
-            for name in ("Connected", "Charging", "Battery", "Notification", "Find Flipper"):
+            for name in ("Connected", "Charging", "Battery", "Notification", "Find Flipper", "HA Remote app"):
                 assert any(n and n.endswith(name) for n in names), (name, names)
 
             notify_id = next(e for e in states if e.startswith("notify."))

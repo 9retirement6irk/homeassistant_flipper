@@ -59,6 +59,22 @@ F  → BAT|<percent>|<1 if charging, else 0>      after OK, on a change, and onc
 HA → N|<flags>|<title>|<text>                    shown until a key is pressed; flag f = keep alerting
 ```
 
+## App updates
+
+```
+F  → VER|<app version>|<firmware origin>|<API major>|<API minor>   once per connection
+HA → UPD|<version>|<size>                        an offer: the Flipper asks the user
+F  → UPGET|<version>                              the user said yes
+HA → UB|<version>|<size>|<sha256 hex>|<flags>     start; flag a = install when done
+HA → UD|<offset>|<base64 of up to 96 bytes>       data, in order
+F  → UACK|<bytes received>                        after UB, every 1024 bytes and at the end
+HA → UE                                           end; the Flipper checks size and SHA-256
+F  → UOK|<version> | UERR|<reason>
+HA → UX                                           cancel
+```
+
+Home Assistant sends up to 1024 bytes, then waits for the `UACK` before sending more. The Flipper stages the file in `apps_data/ha_remote/`. To install, it launches the new version from there with `install:<path>`, and that version copies itself over the old one once the old app has exited.
+
 ## Media browser
 
 Pressing OK on a media player opens its library. Home Assistant reads it from the player's own media browser, the one the Media panel shows. For a Music Assistant player, that means Artists, Albums, Tracks, Playlists, Radio stations, Podcasts and Audiobooks. The top level also has play/pause, next and previous.

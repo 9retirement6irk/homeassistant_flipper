@@ -14,6 +14,10 @@
  *   #BDUMP                  print the browser page
  *   #BAT <percent> <0|1>    report the battery
  *   #NOTE                   print the last notification
+ *   #VER <app version>      report the app version (firmware Unleashed, API 88.30)
+ *   #UACCEPT / #UDECLINE    answer an update offer
+ *   #UNOSD                  make opening the update file fail
+ *   #UDUMP                  print the update state
  * stdout: what the Flipper would notify, plus "#..." lines answering #DUMP
  * and "#TOKEN ..." whenever the token changes.
  */
@@ -24,6 +28,40 @@
 #include <string.h>
 
 static unsigned long rng_state = 12345;
+
+/* The "SD card" for updates */
+static uint8_t update_buf[256 * 1024];
+static size_t update_len;
+static bool update_open_ok = true;
+
+static bool host_update_open(void* ctx, uint32_t size) {
+    (void)ctx;
+    (void)size;
+    update_len = 0;
+    return update_open_ok;
+}
+
+static bool host_update_write(void* ctx, const uint8_t* data, size_t len) {
+    (void)ctx;
+    if(update_len + len > sizeof(update_buf)) return false;
+    memcpy(update_buf + update_len, data, len);
+    update_len += len;
+    return true;
+}
+
+static bool host_update_finish(void* ctx, bool ok, const char* version) {
+    (void)ctx;
+    uint8_t digest[ZR_SHA256_LEN];
+    ZrSha256 sha;
+    zr_sha256_init(&sha);
+    zr_sha256_update(&sha, update_buf, update_len);
+    zr_sha256_final(&sha, digest);
+    char hex[ZR_SHA256_LEN * 2 + 1];
+    zr_hex_encode(digest, ZR_SHA256_LEN, hex);
+    printf("#UFINISH ok=%d version=%s len=%zu sha=%s\n", ok, version, update_len, hex);
+    fflush(stdout);
+    return true;
+}
 
 static void host_send(void* ctx, const char* line) {
     (void)ctx;
@@ -53,7 +91,13 @@ static void host_token(void* ctx, bool paired, const uint8_t* token) {
 
 int main(int argc, char** argv) {
     ZrProtoCallbacks cb = {
-        .send = host_send, .random = host_random, .token_changed = host_token, .ctx = NULL};
+        .send = host_send,
+        .random = host_random,
+        .token_changed = host_token,
+        .update_open = host_update_open,
+        .update_write = host_update_write,
+        .update_finish = host_update_finish,
+        .ctx = NULL};
     ZrProto proto;
     if(argc > 2) rng_state = strtoul(argv[2], NULL, 10);
     zr_proto_init(&proto, &cb);
@@ -108,6 +152,24 @@ int main(int argc, char** argv) {
                 if(sscanf(line + 5, "%u %u", &pct, &chg) == 2) {
                     if(!zr_proto_battery(&proto, (uint8_t)pct, chg)) printf("#BATFAIL\n");
                 }
+            } else if(strcmp(line, "#UACCEPT") == 0) {
+                if(!zr_proto_update_accept(&proto)) printf("#UFAIL\n");
+            } else if(strcmp(line, "#UDECLINE") == 0) {
+                zr_proto_update_decline(&proto);
+            } else if(strcmp(line, "#UNOSD") == 0) {
+                update_open_ok = false;
+            } else if(strncmp(line, "#VER ", 5) == 0) {
+                if(!zr_proto_version(&proto, line + 5, "Unleashed", 88, 30)) printf("#UFAIL\n");
+            } else if(strcmp(line, "#UDUMP") == 0) {
+                ZrUpdate* u = &proto.update;
+                printf(
+                    "#USTATE state=%d version=%s size=%lu received=%lu install=%d error=%s\n",
+                    u->state,
+                    u->version,
+                    (unsigned long)u->size,
+                    (unsigned long)u->received,
+                    u->install_when_ready,
+                    u->error);
             } else if(strcmp(line, "#NOTE") == 0) {
                 printf(
                     "#NOTE active=%d find=%d serial=%lu title=%s text=%s\n",

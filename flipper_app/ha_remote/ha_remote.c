@@ -6,12 +6,16 @@
  */
 #include "zr_profile.h"
 #include "zr_proto.h"
+#include "zr_version.h"
 
 #include <furi.h>
 #include <furi_hal_bt.h>
 #include <furi_hal_power.h>
 #include <furi_hal_random.h>
 #include <bt/bt_service/bt.h>
+#include <furi_hal_info.h>
+#include <furi_hal_version.h>
+#include <loader/loader.h>
 #include <gui/gui.h>
 #include <gui/elements.h>
 #include <notification/notification_messages.h>
@@ -30,6 +34,16 @@
 #define ZR_LIST_TOP   (13)
 
 #define ZR_RX_BUFFER (1024)
+
+/* Updates are staged here with full paths, not /data: the loader starts the
+ * staged copy as a different app. */
+#define ZR_UPDATE_DIR      EXT_PATH("apps_data/ha_remote")
+#define ZR_UPDATE_PART     ZR_UPDATE_DIR "/update.part"
+#define ZR_UPDATE_FAP      ZR_UPDATE_DIR "/update.fap" // what gets started to install
+#define ZR_UPDATE_BIN      ZR_UPDATE_DIR "/update.bin" // the copy it installs from
+#define ZR_UPDATE_VERSION  ZR_UPDATE_DIR "/update.txt"
+#define ZR_DEFAULT_PATH    EXT_PATH("apps/Bluetooth/ha_remote.fap")
+#define ZR_INSTALL_ARG     "install:"
 
 #define ZR_BATTERY_EVERY_MS (60 * 1000)
 #define ZR_FIND_EVERY_MS    (3 * 1000)
@@ -78,6 +92,10 @@ typedef struct {
     uint32_t note_serial; // last notification alerted for
     uint32_t note_started_at;
     uint32_t note_alert_at; // last alert sound
+
+    bool version_sent; // this session
+    File* update_file;
+    bool exit_to_install;
 } ZrApp;
 
 /* ---------- pairing token on the SD card ---------- */
@@ -112,6 +130,122 @@ static bool zr_token_load(ZrApp* app, uint8_t* token) {
     storage_file_close(file);
     storage_file_free(file);
     return ok;
+}
+
+/* ---------- app update: staging and installing ---------- */
+
+static bool zr_update_open(void* ctx, uint32_t size) {
+    UNUSED(size);
+    ZrApp* app = ctx;
+    storage_simply_mkdir(app->storage, ZR_UPDATE_DIR);
+    if(app->update_file) {
+        storage_file_close(app->update_file);
+    } else {
+        app->update_file = storage_file_alloc(app->storage);
+    }
+    return storage_file_open(app->update_file, ZR_UPDATE_PART, FSAM_WRITE, FSOM_CREATE_ALWAYS);
+}
+
+static bool zr_update_write(void* ctx, const uint8_t* data, size_t len) {
+    ZrApp* app = ctx;
+    return app->update_file && storage_file_write(app->update_file, data, len) == len;
+}
+
+static bool zr_update_finish(void* ctx, bool ok, const char* version) {
+    ZrApp* app = ctx;
+    if(app->update_file) {
+        storage_file_close(app->update_file);
+        storage_file_free(app->update_file);
+        app->update_file = NULL;
+    }
+    if(!ok) {
+        storage_simply_remove(app->storage, ZR_UPDATE_PART);
+        return false;
+    }
+    storage_simply_remove(app->storage, ZR_UPDATE_FAP);
+    if(storage_common_rename(app->storage, ZR_UPDATE_PART, ZR_UPDATE_FAP) != FSE_OK) return false;
+    File* file = storage_file_alloc(app->storage);
+    bool saved = storage_file_open(file, ZR_UPDATE_VERSION, FSAM_WRITE, FSOM_CREATE_ALWAYS) &&
+                 storage_file_write(file, version, strlen(version)) == strlen(version);
+    storage_file_close(file);
+    storage_file_free(file);
+    return saved;
+}
+
+/* Start the downloaded version, which installs itself over this one once this
+ * app has exited (a running app's file stays open, so it can't be replaced). */
+static bool zr_install_update(ZrApp* app) {
+    storage_simply_remove(app->storage, ZR_UPDATE_BIN);
+    if(storage_common_copy(app->storage, ZR_UPDATE_FAP, ZR_UPDATE_BIN) != FSE_OK) {
+        FURI_LOG_E(TAG, "Can't copy the update");
+        return false;
+    }
+    Loader* loader = furi_record_open(RECORD_LOADER);
+    FuriString* path = furi_string_alloc();
+    if(!loader_get_application_launch_path(loader, path) || furi_string_empty(path) ||
+       furi_string_search_str(path, "update.fap") != FURI_STRING_FAILURE) {
+        furi_string_set(path, ZR_DEFAULT_PATH);
+    }
+    FuriString* args = furi_string_alloc_printf(ZR_INSTALL_ARG "%s", furi_string_get_cstr(path));
+    loader_enqueue_launch(
+        loader, ZR_UPDATE_FAP, furi_string_get_cstr(args), LoaderDeferredLaunchFlagGui);
+    furi_string_free(args);
+    furi_string_free(path);
+    furi_record_close(RECORD_LOADER);
+    return true;
+}
+
+static bool zr_read_staged_version(ZrApp* app, char* out, size_t out_size) {
+    bool ok = false;
+    File* file = storage_file_alloc(app->storage);
+    if(storage_file_open(file, ZR_UPDATE_VERSION, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        size_t n = storage_file_read(file, out, out_size - 1);
+        out[n] = '\0';
+        ok = n > 0;
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+    return ok;
+}
+
+/* Run at start: finish an install, or offer a staged update again */
+static void zr_update_startup(ZrApp* app, const char* args) {
+    ZrNotification* note = &app->proto.note;
+    if(args && strncmp(args, ZR_INSTALL_ARG, strlen(ZR_INSTALL_ARG)) == 0) {
+        // This is the new version, started from the staging folder
+        const char* target = args + strlen(ZR_INSTALL_ARG);
+        storage_simply_remove(app->storage, target);
+        bool ok = storage_common_copy(app->storage, ZR_UPDATE_BIN, target) == FSE_OK;
+        if(ok) {
+            storage_simply_remove(app->storage, ZR_UPDATE_BIN);
+            storage_simply_remove(app->storage, ZR_UPDATE_VERSION);
+        }
+        strlcpy(note->title, ok ? "Updated" : "Update failed", sizeof(note->title));
+        snprintf(
+            note->text,
+            sizeof(note->text),
+            ok ? "HA Remote %s is installed." : "Couldn't install %s. Copy it with qFlipper.",
+            ZR_APP_VERSION);
+        note->active = true;
+        note->serial++;
+        return;
+    }
+
+    char staged[ZR_VERSION_MAX];
+    bool have = storage_file_exists(app->storage, ZR_UPDATE_FAP) &&
+                zr_read_staged_version(app, staged, sizeof(staged));
+    if(have && strcmp(staged, ZR_APP_VERSION) != 0) {
+        // Downloaded earlier but not installed: offer it again
+        ZrUpdate* u = &app->proto.update;
+        strlcpy(u->version, staged, sizeof(u->version));
+        u->state = ZrUpdateReady;
+        u->install_when_ready = false;
+    } else {
+        // Nothing staged, or it's this version: tidy up
+        storage_simply_remove(app->storage, ZR_UPDATE_FAP);
+        storage_simply_remove(app->storage, ZR_UPDATE_VERSION);
+        storage_simply_remove(app->storage, ZR_UPDATE_BIN);
+    }
 }
 
 /* ---------- protocol callbacks (main thread, mutex held) ---------- */
@@ -381,6 +515,55 @@ static void zr_draw_note(Canvas* canvas, const ZrNotification* note) {
     canvas_draw_str_aligned(canvas, 126, 63, AlignRight, AlignBottom, "any key: OK");
 }
 
+static bool zr_update_screen(const ZrUpdate* u) {
+    return u->state != ZrUpdateIdle;
+}
+
+static void zr_draw_update(Canvas* canvas, const ZrUpdate* u) {
+    char line[48];
+    switch(u->state) {
+    case ZrUpdateOffered:
+        zr_draw_header(canvas, "update");
+        snprintf(line, sizeof(line), "HA Remote %s is available", u->version);
+        canvas_draw_str(canvas, 2, 24, line);
+        snprintf(
+            line,
+            sizeof(line),
+            "You have %s. %lu KB",
+            ZR_APP_VERSION,
+            (unsigned long)((u->size + 1023) / 1024));
+        canvas_draw_str(canvas, 2, 35, line);
+        canvas_draw_str(canvas, 2, 62, "OK: install   Back: not now");
+        break;
+    case ZrUpdateRequested:
+    case ZrUpdateReceiving: {
+        zr_draw_header(canvas, "updating");
+        snprintf(line, sizeof(line), "Downloading %s...", u->version);
+        canvas_draw_str(canvas, 2, 24, line);
+        float progress = u->size ? (float)u->received / (float)u->size : 0.0f;
+        elements_progress_bar(canvas, 2, 30, 124, progress);
+        canvas_draw_str(canvas, 2, 52, "Keep the app open, near");
+        canvas_draw_str(canvas, 2, 62, "a Bluetooth proxy");
+        break;
+    }
+    case ZrUpdateReady:
+        zr_draw_header(canvas, "update");
+        snprintf(line, sizeof(line), "HA Remote %s downloaded", u->version);
+        canvas_draw_str(canvas, 2, 24, line);
+        canvas_draw_str(canvas, 2, 35, "The app restarts to install it.");
+        canvas_draw_str(canvas, 2, 62, "OK: install   Back: later");
+        break;
+    case ZrUpdateFailed:
+        zr_draw_header(canvas, "update");
+        canvas_draw_str(canvas, 2, 24, "The update failed:");
+        canvas_draw_str(canvas, 2, 35, u->error);
+        canvas_draw_str(canvas, 2, 62, "Back: dismiss");
+        break;
+    default:
+        break;
+    }
+}
+
 static void zr_draw_callback(Canvas* canvas, void* context) {
     ZrApp* app = context;
     furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
@@ -390,6 +573,8 @@ static void zr_draw_callback(Canvas* canvas, void* context) {
 
     if(proto->note.active) {
         zr_draw_note(canvas, &proto->note);
+    } else if(zr_update_screen(&proto->update)) {
+        zr_draw_update(canvas, &proto->update);
     } else if(!proto->paired) {
         zr_draw_header(canvas, connected ? "linked" : "not paired");
         canvas_set_font(canvas, FontSecondary);
@@ -454,6 +639,18 @@ static bool zr_handle_input(ZrApp* app, const InputEvent* input) {
         }
         return true;
     }
+    ZrUpdate* update = &proto->update;
+    if(zr_update_screen(update)) {
+        if(input->type != InputTypeShort) return true;
+        if(input->key == InputKeyOk && update->state == ZrUpdateOffered) {
+            zr_proto_update_accept(proto);
+        } else if(input->key == InputKeyOk && update->state == ZrUpdateReady) {
+            update->install_when_ready = true; // the main loop installs it
+        } else if(input->key == InputKeyBack) {
+            zr_proto_update_decline(proto); // not while downloading
+        }
+        return true;
+    }
     bool in_list = proto->session == ZrSessionReady && proto->list_complete && proto->count > 0;
     if(in_list && proto->browse.active) {
         zr_browser_input(app, input);
@@ -514,7 +711,15 @@ static void zr_tick(ZrApp* app) {
 
     if(proto->session != ZrSessionReady) {
         app->battery_sent_at = 0;
+        app->version_sent = false;
     } else {
+        if(!app->version_sent) {
+            uint16_t major = 0, minor = 0;
+            furi_hal_info_get_api_version(&major, &minor);
+            const Version* fw = furi_hal_version_get_firmware_version();
+            app->version_sent = zr_proto_version(
+                proto, ZR_APP_VERSION, fw ? version_get_firmware_origin(fw) : "", major, minor);
+        }
         uint8_t pct = furi_hal_power_get_pct();
         bool charging = furi_hal_power_is_charging();
         bool changed = pct != app->battery_pct || charging != app->battery_charging;
@@ -525,6 +730,16 @@ static void zr_tick(ZrApp* app) {
                 app->battery_pct = pct;
                 app->battery_charging = charging;
             }
+        }
+    }
+
+    ZrUpdate* update = &proto->update;
+    if(update->state == ZrUpdateReady && update->install_when_ready && !app->exit_to_install) {
+        if(zr_install_update(app)) {
+            app->exit_to_install = true;
+        } else {
+            update->state = ZrUpdateFailed;
+            strlcpy(update->error, "Can't copy it on the SD card", sizeof(update->error));
         }
     }
 
@@ -578,7 +793,7 @@ static void zr_bt_stop(ZrApp* app) {
 /* ---------- app ---------- */
 
 int32_t ha_remote_app(void* p) {
-    UNUSED(p);
+    const char* args = p;
     ZrApp* app = malloc(sizeof(ZrApp));
     memset(app, 0, sizeof(ZrApp));
 
@@ -592,11 +807,15 @@ int32_t ha_remote_app(void* p) {
         .send = zr_proto_send,
         .random = zr_proto_random,
         .token_changed = zr_proto_token_changed,
+        .update_open = zr_update_open,
+        .update_write = zr_update_write,
+        .update_finish = zr_update_finish,
         .ctx = app,
     };
     zr_proto_init(&app->proto, &callbacks);
     uint8_t token[ZR_TOKEN_LEN];
     if(zr_token_load(app, token)) zr_proto_set_token(&app->proto, token);
+    zr_update_startup(app, args);
 
     app->view_port = view_port_alloc();
     view_port_draw_callback_set(app->view_port, zr_draw_callback, app);
@@ -612,6 +831,7 @@ int32_t ha_remote_app(void* p) {
         if(furi_message_queue_get(app->queue, &event, furi_ms_to_ticks(1000)) != FuriStatusOk) {
             furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
             zr_tick(app);
+            if(app->exit_to_install) running = false;
             furi_mutex_release(app->mutex);
             continue;
         }
@@ -653,11 +873,16 @@ int32_t ha_remote_app(void* p) {
             break;
         }
         zr_tick(app);
+        if(app->exit_to_install) running = false; // the new version takes over
         furi_mutex_release(app->mutex);
         view_port_update(app->view_port);
     }
 
     zr_bt_stop(app);
+    if(app->update_file) {
+        storage_file_close(app->update_file);
+        storage_file_free(app->update_file);
+    }
 
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);

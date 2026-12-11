@@ -81,6 +81,11 @@
       "find": {
         "name": "Find Flipper"
       }
+    },
+    "update": {
+      "app_update": {
+        "name": "HA Remote app"
+      }
     }
   }
 }

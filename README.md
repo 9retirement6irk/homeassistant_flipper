@@ -50,6 +50,16 @@ Without HACS, copy `custom_components/zero_remote` into `config/custom_component
 2. Download the `.fap` that matches your firmware (official or Unleashed, release or dev).
 3. Copy it to `apps/Bluetooth` on the SD card. To build it yourself, see [the app's README](flipper_app/ha_remote/README.md).
 
+## Updating the Flipper app
+
+Once HA Remote is installed, updates can arrive over Bluetooth. You don't need qFlipper again unless the app stops starting.
+
+- When Home Assistant knows of a newer build for your firmware, the Flipper says so when HA Remote connects. **OK** downloads and installs it, and **Back** skips it until next time.
+- The **HA Remote app** update entity in Home Assistant shows the installed and latest versions. **Install** sends the update from there, with progress, and the Flipper installs it on its own.
+- Installing restarts the app: the new version starts from a staging folder, copies itself over the old one, and says "Updated". A download you skipped stays on the SD card and is offered again the next time the app opens.
+- New builds come from this repo's GitHub releases. Publishing a release attaches a `.fap` for official and Unleashed firmware (release and dev). Home Assistant picks the one that matches the Flipper's firmware and checks for new ones every 6 hours. If there's no build for your firmware (after a firmware update, say), it says so instead.
+- A transfer takes a minute or two through a proxy. The Flipper checks the file's SHA-256 before using it, and only Home Assistant (after the pairing token check) can send one.
+
 ## Set up
 
 1. Open **HA Remote** on the Flipper (Apps → Bluetooth). It shows a PIN.

@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "zr_sha256.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +30,10 @@
 #define ZR_BROWSE_COMMAND    (1 << 2) // play/pause, next, previous
 
 #define ZR_NOTE_TEXT_MAX (120)
+
+#define ZR_VERSION_MAX     (16)
+#define ZR_UPDATE_ACK_EVERY (1024) // bytes between UACKs
+#define ZR_UPDATE_CHUNK_MAX (96) // bytes in one UD line
 
 typedef enum {
     ZrSessionIdle, // no Home Assistant connected, or it hasn't said hello
@@ -79,12 +85,39 @@ typedef struct {
     uint32_t serial; // bumps with each new notification
 } ZrNotification;
 
+typedef enum {
+    ZrUpdateIdle,
+    ZrUpdateOffered, // Home Assistant has a newer version: ask
+    ZrUpdateRequested, // the user said yes, waiting for it to start
+    ZrUpdateReceiving,
+    ZrUpdateReady, // downloaded and checked
+    ZrUpdateFailed,
+} ZrUpdateState;
+
+typedef struct {
+    ZrUpdateState state;
+    char version[ZR_VERSION_MAX];
+    uint32_t size;
+    uint32_t received;
+    uint32_t acked;
+    uint8_t sha256[ZR_SHA256_LEN];
+    ZrSha256 hash;
+    bool install_when_ready; // the user already agreed, on the Flipper or in Home Assistant
+    char declined[ZR_VERSION_MAX]; // "not now" for this version, this session
+    char error[ZR_NAME_MAX];
+} ZrUpdate;
+
 typedef struct {
     /* Sends one message; the implementation adds the newline */
     void (*send)(void* ctx, const char* line);
     void (*random)(void* ctx, uint8_t* buf, size_t len);
     /* The pairing token changed: save it (paired) or delete it (!paired) */
     void (*token_changed)(void* ctx, bool paired, const uint8_t* token);
+    /* Storing a downloaded update: open (create) the staging file, append,
+     * then finish(ok): keep it if ok, delete it otherwise. Optional. */
+    bool (*update_open)(void* ctx, uint32_t size);
+    bool (*update_write)(void* ctx, const uint8_t* data, size_t len);
+    bool (*update_finish)(void* ctx, bool ok, const char* version);
     void* ctx;
 } ZrProtoCallbacks;
 
@@ -107,6 +140,7 @@ typedef struct {
 
     ZrBrowse browse;
     ZrNotification note;
+    ZrUpdate update;
 
     char line[ZR_LINE_MAX];
     size_t line_len;
@@ -138,6 +172,21 @@ bool zr_proto_browse_play(ZrProto* proto, uint8_t item);
 /** Up one level; returns false when the browser closed instead */
 bool zr_proto_browse_back(ZrProto* proto);
 void zr_proto_browse_close(ZrProto* proto);
+
+/** Tell Home Assistant which app and firmware this is (ready session only) */
+bool zr_proto_version(
+    ZrProto* proto,
+    const char* app_version,
+    const char* firmware_origin,
+    uint16_t api_major,
+    uint16_t api_minor);
+
+/** The user said yes (OK) or not now (Back) to an offered update */
+bool zr_proto_update_accept(ZrProto* proto);
+void zr_proto_update_decline(ZrProto* proto);
+
+/** Decode base64 into out; returns the length, or -1 */
+int zr_base64_decode(const char* in, uint8_t* out, size_t out_max);
 
 /** Report the battery (only sent in a ready session) */
 bool zr_proto_battery(ZrProto* proto, uint8_t percent, bool charging);

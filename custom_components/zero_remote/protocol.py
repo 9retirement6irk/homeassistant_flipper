@@ -4,6 +4,7 @@ so it can be tested against the Flipper's own C code. See PROTOCOL.md."""
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Awaitable, Callable
 import hashlib
 import hmac
@@ -25,6 +26,8 @@ NOTE_MAX = 119  # ZR_NOTE_TEXT_MAX - 1; with the title it still fits LINE_MAX
 DEFAULT_CHUNK = 20
 MAX_CHUNK = 64  # ZR_RX_LEN_MAX in zr_profile.c
 TIMEOUT = 10.0
+UPDATE_CHUNK = 96  # ZR_UPDATE_CHUNK_MAX
+UPDATE_WINDOW = 1024  # ZR_UPDATE_ACK_EVERY
 
 
 class ZeroRemoteError(Exception):
@@ -41,6 +44,10 @@ class AlreadyPairedError(ZeroRemoteError):
 
 class InvalidPinError(ZeroRemoteError):
     """The PIN didn't match the one on the Flipper's screen."""
+
+
+class UpdateError(ZeroRemoteError):
+    """The Flipper didn't take the update."""
 
 
 class AuthError(ZeroRemoteError):
@@ -120,6 +127,9 @@ class Session:
         self.on_browse: BrowseCallback | None = None
         self.on_browse_play: BrowseCallback | None = None
         self.on_battery: Callable[[int, bool], None] | None = None
+        # (app version, firmware origin, API major, API minor)
+        self.on_version: Callable[[str, str, int, int], None] | None = None
+        self.on_update_request: Callable[[str], None] | None = None
 
     # ----- transport -----
 
@@ -131,6 +141,11 @@ class Session:
                 self._handle_browse(line)
             elif line.startswith("BAT|"):
                 self._handle_battery(line)
+            elif line.startswith("VER|"):
+                self._handle_version(line)
+            elif line.startswith("UPGET|"):
+                if self.ready and self.on_update_request:
+                    self.on_update_request(line.split("|", 1)[1])
             elif line == "PONG":
                 continue
             else:
@@ -235,8 +250,54 @@ class Session:
             f"N|{'f' if find else ''}|{clean(title, NAME_MAX)}|{clean(text, NOTE_MAX)}"
         )
 
+    async def send_update_offer(self, version: str, size: int) -> None:
+        await self.send(f"UPD|{clean(version, 15)}|{size}")
+
+    async def send_update(
+        self,
+        version: str,
+        data: bytes,
+        install: bool,
+        progress: Callable[[int], None] | None = None,
+    ) -> None:
+        """Send a new .fap; the Flipper checks it and keeps it (or installs it)."""
+        digest = hashlib.sha256(data).hexdigest()
+        flags = "a" if install else ""
+        await self.send(f"UB|{clean(version, 15)}|{len(data)}|{digest}|{flags}")
+        acked = await self._update_ack()
+        sent = 0
+        while sent < len(data):
+            chunk = data[sent : sent + UPDATE_CHUNK]
+            await self.send(f"UD|{sent}|{base64.b64encode(chunk).decode()}")
+            sent += len(chunk)
+            if sent - acked >= UPDATE_WINDOW or sent == len(data):
+                acked = await self._update_ack()
+                if progress:
+                    progress(acked * 100 // len(data))
+        await self.send("UE")
+        fields = await self._expect("UOK", "UERR")
+        if fields[0] == "UERR":
+            raise UpdateError(fields[1] if len(fields) > 1 else "failed")
+
+    async def _update_ack(self) -> int:
+        fields = await self._expect("UACK", "UERR")
+        if fields[0] == "UERR":
+            raise UpdateError(fields[1] if len(fields) > 1 else "failed")
+        return int(fields[1])
+
     async def ping(self) -> None:
         await self.send("PING")
+
+    def _handle_version(self, line: str) -> None:
+        fields = line.split("|")
+        if not self.ready or len(fields) != 5:
+            return
+        try:
+            major, minor = int(fields[3]), int(fields[4])
+        except ValueError:
+            return
+        if self.on_version:
+            self.on_version(fields[1], fields[2], major, minor)
 
     def _handle_battery(self, line: str) -> None:
         fields = line.split("|")

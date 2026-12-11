@@ -19,6 +19,7 @@ from custom_components.zero_remote.protocol import (
     InvalidPinError,
     NotPairedError,
     Session,
+    UpdateError,
     clean,
     mac,
 )
@@ -108,6 +109,10 @@ class FakeFlipper:
     async def note(self) -> str:
         await self.test_command("#NOTE")
         return await self.expect("#NOTE ")
+
+    async def update_state(self) -> str:
+        await self.test_command("#UDUMP")
+        return await self.expect("#USTATE")
 
     async def close(self) -> None:
         self.proc.stdin.close()
@@ -382,5 +387,73 @@ def test_battery_and_notifications(host_flipper):
 
         await session.send_notification("Find my Flipper", "Here I am", find=True)
         assert "active=1 find=1 serial=2 title=Find my Flipper text=Here I am" in await flipper.note()
+
+    run(host_flipper, body, token=TOKEN)
+
+
+def test_app_update(host_flipper):
+    import hashlib
+    import os
+
+    async def body(flipper, session, pin):
+        await session.authenticate(TOKEN)
+        versions, requests = [], []
+        session.on_version = lambda *args: versions.append(args)
+        session.on_update_request = requests.append
+
+        await flipper.test_command("#VER 0.5")
+        async with asyncio.timeout(3):
+            while not versions:
+                await asyncio.sleep(0.01)
+        assert versions == [("0.5", "Unleashed", 88, 30)]
+
+        # Offered, declined: the same version isn't offered again this session
+        await session.send_update_offer("0.6", 3000)
+        assert "state=1 version=0.6 size=3000" in await flipper.update_state()
+        await flipper.test_command("#UDECLINE")
+        await session.send_update_offer("0.6", 3000)
+        assert "state=0" in await flipper.update_state()
+
+        # A newer one, accepted on the Flipper: it asks, and the transfer installs
+        await session.send_update_offer("0.7", 2500)
+        await flipper.test_command("#UACCEPT")
+        async with asyncio.timeout(3):
+            while not requests:
+                await asyncio.sleep(0.01)
+        assert requests == ["0.7"]
+
+        data = os.urandom(2500)
+        progress = []
+        await session.send_update("0.7", data, install=False, progress=progress.append)
+        finish = await flipper.expect("#UFINISH")
+        assert finish == f"#UFINISH ok=1 version=0.7 len=2500 sha={hashlib.sha256(data).hexdigest()}"
+        assert progress[-1] == 100 and len(progress) >= 2
+        # Requested on the Flipper, so it installs even though the flag wasn't set
+        assert "state=4 version=0.7 size=2500 received=2500 install=1" in await flipper.update_state()
+
+        # Pushed from Home Assistant without asking, then a corrupted one
+        await session.send_update("0.8", b"x" * 300, install=True)
+        await flipper.expect("#UFINISH ok=1")
+        assert "install=1" in await flipper.update_state()
+
+        original = session.send
+
+        async def corrupt(line):
+            if line.startswith("UB|"):
+                parts = line.split("|")
+                parts[3] = "0" * 64  # wrong checksum
+                line = "|".join(parts)
+            await original(line)
+
+        session.send = corrupt
+        with pytest.raises(UpdateError, match="Checksum mismatch"):
+            await session.send_update("0.9", b"y" * 500, install=True)
+        assert (await flipper.expect("#UFINISH")).startswith("#UFINISH ok=0")
+        assert "state=5" in await flipper.update_state()
+        session.send = original
+
+        await flipper.test_command("#UNOSD")
+        with pytest.raises(UpdateError, match="SD card"):
+            await session.send_update("1.0", b"z" * 10, install=True)
 
     run(host_flipper, body, token=TOKEN)

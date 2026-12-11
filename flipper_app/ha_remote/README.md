@@ -26,6 +26,10 @@ ufbt launch                      # build, install and start it over USB
 
 The `HA Remote: build the Flipper app` GitHub Action also builds it for official and Unleashed firmware, release and dev. You can download the `.fap` from the run's artifacts and copy it to `apps/Bluetooth` on the SD card with qFlipper.
 
+## Updates
+
+After the first install, updates come over Bluetooth from Home Assistant: the app offers them on screen, or the Zero Remote integration's update entity sends one. Publish a GitHub release and the workflow attaches the builds Home Assistant looks for (`ha_remote-<version>-<firmware>-api<major>.<minor>.fap`).
+
 ## Notes
 
 - Flipper apps can't run in the background, so the connection lasts as long as the app is open. Opening the app takes over Bluetooth, so the phone app disconnects until you exit.

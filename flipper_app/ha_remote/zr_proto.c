@@ -123,7 +123,28 @@ void zr_proto_unpair(ZrProto* proto) {
     if(proto->cb.token_changed) proto->cb.token_changed(proto->cb.ctx, false, NULL);
 }
 
+static void zr_update_fail(ZrProto* proto, const char* reason, bool tell) {
+    ZrUpdate* u = &proto->update;
+    bool was_receiving = u->state == ZrUpdateReceiving;
+    u->state = ZrUpdateFailed;
+    zr_copy(u->error, sizeof(u->error), reason);
+    if(was_receiving && proto->cb.update_finish) {
+        proto->cb.update_finish(proto->cb.ctx, false, u->version);
+    }
+    if(tell) {
+        char out[48];
+        snprintf(out, sizeof(out), "UERR|%s", reason);
+        zr_send(proto, out);
+    }
+}
+
 void zr_proto_disconnected(ZrProto* proto) {
+    ZrUpdateState update = proto->update.state;
+    if(update == ZrUpdateReceiving) {
+        zr_update_fail(proto, "Connection lost", false);
+    } else if(update == ZrUpdateOffered || update == ZrUpdateRequested) {
+        proto->update.state = ZrUpdateIdle; // offered again on the next connection
+    }
     proto->session = ZrSessionIdle;
     proto->line_len = 0;
     proto->line_overflow = false;
@@ -234,6 +255,8 @@ static void zr_handle_state(ZrProto* proto, char** f, size_t n) {
     zr_copy(e->state, sizeof(e->state), f[2]);
     e->pending = false;
 }
+
+static void zr_handle_update(ZrProto* proto, const char* cmd, char** f, size_t n);
 
 /* ---------- media browser ---------- */
 
@@ -414,6 +437,8 @@ static void zr_handle_line(ZrProto* proto, char* line) {
         zr_send(proto, "PONG");
     } else if(cmd[0] == 'B') {
         zr_handle_browse(proto, cmd, f, n);
+    } else if(cmd[0] == 'U') {
+        zr_handle_update(proto, cmd, f, n);
     } else if(strcmp(cmd, "N") == 0) {
         // N|<flags>|<title>|<text>; flags: f = keep alerting until a key is pressed
         if(n < 4) return;
@@ -442,6 +467,163 @@ void zr_proto_feed(ZrProto* proto, const uint8_t* data, size_t len) {
         } else {
             proto->line_overflow = true; // drop the whole line
         }
+    }
+}
+
+/* ---------- app update ---------- */
+
+int zr_base64_decode(const char* in, uint8_t* out, size_t out_max) {
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t n = 0;
+    for(; *in && *in != '='; in++) {
+        char c = *in;
+        int v;
+        if(c >= 'A' && c <= 'Z')
+            v = c - 'A';
+        else if(c >= 'a' && c <= 'z')
+            v = c - 'a' + 26;
+        else if(c >= '0' && c <= '9')
+            v = c - '0' + 52;
+        else if(c == '+')
+            v = 62;
+        else if(c == '/')
+            v = 63;
+        else
+            return -1;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if(bits >= 8) {
+            bits -= 8;
+            if(n >= out_max) return -1;
+            out[n++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return (int)n;
+}
+
+bool zr_proto_version(
+    ZrProto* proto,
+    const char* app_version,
+    const char* firmware_origin,
+    uint16_t api_major,
+    uint16_t api_minor) {
+    if(proto->session != ZrSessionReady) return false;
+    char origin[24];
+    zr_copy(origin, sizeof(origin), firmware_origin ? firmware_origin : "");
+    for(char* c = origin; *c; c++) {
+        if(*c == '|') *c = ' ';
+    }
+    char out[80];
+    snprintf(out, sizeof(out), "VER|%s|%s|%u|%u", app_version, origin, api_major, api_minor);
+    zr_send(proto, out);
+    return true;
+}
+
+bool zr_proto_update_accept(ZrProto* proto) {
+    ZrUpdate* u = &proto->update;
+    if(u->state != ZrUpdateOffered || proto->session != ZrSessionReady) return false;
+    u->state = ZrUpdateRequested;
+    u->install_when_ready = true;
+    char out[40];
+    snprintf(out, sizeof(out), "UPGET|%s", u->version);
+    zr_send(proto, out);
+    return true;
+}
+
+void zr_proto_update_decline(ZrProto* proto) {
+    ZrUpdate* u = &proto->update;
+    if(u->state == ZrUpdateOffered) {
+        zr_copy(u->declined, sizeof(u->declined), u->version);
+        u->state = ZrUpdateIdle;
+    } else if(u->state == ZrUpdateFailed || u->state == ZrUpdateReady) {
+        u->state = ZrUpdateIdle;
+    }
+}
+
+static void zr_handle_update(ZrProto* proto, const char* cmd, char** f, size_t n) {
+    ZrUpdate* u = &proto->update;
+    uint32_t value;
+
+    if(strcmp(cmd, "UPD") == 0) {
+        // UPD|<version>|<size>: an offer
+        if(n < 3 || !zr_parse_uint(f[2], 0xffffffu, &value)) return;
+        if(u->state == ZrUpdateReceiving || u->state == ZrUpdateRequested) return;
+        if(strcmp(f[1], u->declined) == 0) return;
+        zr_copy(u->version, sizeof(u->version), f[1]);
+        u->size = value;
+        u->state = ZrUpdateOffered;
+    } else if(strcmp(cmd, "UB") == 0) {
+        // UB|<version>|<size>|<sha256 hex>|<flags>; flag a = install when done
+        if(n < 4 || !zr_parse_uint(f[2], 0xffffffu, &value) || value == 0) return;
+        if(u->state == ZrUpdateReceiving) zr_update_fail(proto, "Restarted", false);
+        bool requested = u->state == ZrUpdateRequested;
+        memset(u, 0, sizeof(ZrUpdate));
+        zr_copy(u->version, sizeof(u->version), f[1]);
+        u->size = value;
+        u->install_when_ready = requested || (n >= 5 && strchr(f[4], 'a') != NULL);
+        if(!zr_hex_decode(f[3], u->sha256, sizeof(u->sha256))) {
+            zr_update_fail(proto, "Bad checksum", true);
+            return;
+        }
+        if(!proto->cb.update_open || !proto->cb.update_open(proto->cb.ctx, value)) {
+            zr_update_fail(proto, "Can't write the SD card", true);
+            return;
+        }
+        zr_sha256_init(&u->hash);
+        u->state = ZrUpdateReceiving;
+        zr_send(proto, "UACK|0");
+    } else if(strcmp(cmd, "UD") == 0) {
+        // UD|<offset>|<base64>
+        if(u->state != ZrUpdateReceiving) return;
+        if(n < 3 || !zr_parse_uint(f[1], 0xffffffu, &value) || value != u->received) {
+            zr_update_fail(proto, "Out of order", true);
+            return;
+        }
+        uint8_t data[ZR_UPDATE_CHUNK_MAX];
+        int len = zr_base64_decode(f[2], data, sizeof(data));
+        if(len <= 0 || u->received + (uint32_t)len > u->size) {
+            zr_update_fail(proto, "Bad data", true);
+            return;
+        }
+        if(!proto->cb.update_write(proto->cb.ctx, data, (size_t)len)) {
+            zr_update_fail(proto, "Can't write the SD card", true);
+            return;
+        }
+        zr_sha256_update(&u->hash, data, (size_t)len);
+        u->received += (uint32_t)len;
+        if(u->received - u->acked >= ZR_UPDATE_ACK_EVERY || u->received == u->size) {
+            u->acked = u->received;
+            char out[24];
+            snprintf(out, sizeof(out), "UACK|%lu", (unsigned long)u->received);
+            zr_send(proto, out);
+        }
+    } else if(strcmp(cmd, "UE") == 0) {
+        if(u->state != ZrUpdateReceiving) return;
+        uint8_t digest[ZR_SHA256_LEN];
+        zr_sha256_final(&u->hash, digest);
+        if(u->received != u->size) {
+            zr_update_fail(proto, "Incomplete", true);
+            return;
+        }
+        unsigned diff = 0;
+        for(size_t i = 0; i < ZR_SHA256_LEN; i++) diff |= digest[i] ^ u->sha256[i];
+        if(diff) {
+            zr_update_fail(proto, "Checksum mismatch", true);
+            return;
+        }
+        if(!proto->cb.update_finish(proto->cb.ctx, true, u->version)) {
+            u->state = ZrUpdateFailed;
+            zr_copy(u->error, sizeof(u->error), "Can't save it");
+            zr_send(proto, "UERR|Can't save it");
+            return;
+        }
+        u->state = ZrUpdateReady;
+        char out[40];
+        snprintf(out, sizeof(out), "UOK|%s", u->version);
+        zr_send(proto, out);
+    } else if(strcmp(cmd, "UX") == 0) {
+        if(u->state == ZrUpdateReceiving) zr_update_fail(proto, "Cancelled", false);
     }
 }
 

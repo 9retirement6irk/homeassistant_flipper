@@ -56,6 +56,7 @@ from .protocol import (
     Session,
     ZeroRemoteError,
 )
+from .updater import AppUpdates, Build, best_build, version_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -137,6 +138,14 @@ class ZeroRemoteDevice:
         self.connected = False
         self.battery: int | None = None
         self.charging: bool | None = None
+
+        # HA Remote updates
+        self.updates = AppUpdates(hass)
+        self.app_version: str | None = None
+        self.firmware: tuple[str, int, int] | None = None  # origin, API major, minor
+        self.latest: Build | None = None
+        self.update_progress: int | None = None
+        self._update_lock = asyncio.Lock()
 
     # ----- lifecycle -----
 
@@ -244,6 +253,8 @@ class ZeroRemoteDevice:
         session.on_browse = self._on_browse
         session.on_browse_play = self._on_browse_play
         session.on_battery = self._on_battery
+        session.on_version = self._on_version
+        session.on_update_request = self._on_update_request
         self._browser = MediaBrowser(self.hass)
         self._session = session
         try:
@@ -330,6 +341,82 @@ class ZeroRemoteDevice:
                 _LOGGER.debug("Sending a state to %s failed: %s", self.address, err)
 
         self.entry.async_create_background_task(self.hass, send(), "zero_remote state")
+
+    # ----- updating the HA Remote app -----
+
+    @property
+    def update_available(self) -> bool:
+        return bool(
+            self.latest
+            and self.app_version
+            and version_key(self.latest.version) > version_key(self.app_version)
+        )
+
+    @callback
+    def _on_version(self, app_version: str, origin: str, major: int, minor: int) -> None:
+        self.app_version = app_version
+        self.firmware = (origin, major, minor)
+        self._signal()
+        self.entry.async_create_background_task(
+            self.hass, self.async_check_update(offer=True), "zero_remote update check"
+        )
+
+    async def async_check_update(self, offer: bool = False, force: bool = False) -> None:
+        await self.updates.async_refresh(force=force)
+        if self.firmware:
+            self.latest = best_build(self.updates.builds, *self.firmware)
+        self._signal()
+        session = self._session
+        if offer and self.update_available and session and session.ready:
+            try:
+                await session.send_update_offer(self.latest.version, self.latest.size)
+            except (BleakError, TimeoutError, ZeroRemoteError) as err:
+                _LOGGER.debug("Offering the update failed: %s", err)
+
+    @callback
+    def _on_update_request(self, version: str) -> None:
+        async def install() -> None:
+            try:
+                await self.async_install_update()
+            except HomeAssistantError as err:
+                _LOGGER.warning("Updating HA Remote failed: %s", err)
+
+        self.entry.async_create_background_task(self.hass, install(), "zero_remote update")
+
+    async def async_install_update(self) -> None:
+        """Download the newest fitting build and send it; the Flipper installs it."""
+        if self._update_lock.locked():
+            raise HomeAssistantError("An update is already being sent")
+        async with self._update_lock:
+            session = self._session
+            if session is None or not session.ready:
+                raise HomeAssistantError(
+                    "The Flipper isn't connected. Open HA Remote on it to update."
+                )
+            await self.async_check_update()
+            build = self.latest
+            if build is None:
+                raise HomeAssistantError("There's no HA Remote build for this Flipper's firmware")
+            self.update_progress = 0
+            self._signal()
+            try:
+                data = await self.updates.async_download(build)
+                await session.send_update(build.version, data, True, self._on_progress)
+            except (BleakError, TimeoutError, ZeroRemoteError, OSError, ValueError) as err:
+                raise HomeAssistantError(f"Couldn't update HA Remote: {err}") from err
+            finally:
+                self.update_progress = None
+                self._signal()
+            _LOGGER.info("Sent HA Remote %s; the Flipper restarts the app to install it", build.version)
+
+    @callback
+    def _on_progress(self, percent: int) -> None:
+        self.update_progress = percent
+        self._signal()
+
+    @callback
+    def _signal(self) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id))
 
     # ----- battery and notifications -----
 

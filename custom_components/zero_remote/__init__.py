@@ -9,7 +9,13 @@ from homeassistant.core import HomeAssistant
 from .const import CONF_ENTITIES
 from .device import ZeroRemoteDevice
 
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.NOTIFY, Platform.SENSOR]
+PLATFORMS = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.NOTIFY,
+    Platform.SENSOR,
+    Platform.UPDATE,
+]
 
 type ZeroRemoteConfigEntry = ConfigEntry[ZeroRemoteDevice]
 
